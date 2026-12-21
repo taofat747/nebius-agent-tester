@@ -260,3 +260,46 @@ if prompt:
                     "_tool_captions": turn_captions,
                 }
             )
+            def load_uploaded_table(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(uploaded_file)
+    if name.endswith(".tsv") or name.endswith(".txt"):
+        return pd.read_csv(uploaded_file, sep=None, engine="python")
+    if name.endswith((".xlsx", ".xls", ".xlsm")):
+        return pd.read_excel(uploaded_file)
+    if name.endswith(".json"):
+        return pd.DataFrame(json.load(uploaded_file))
+    raise ValueError(f"Unsupported format for {uploaded_file.name}")
+
+
+uploaded_tb = st.file_uploader(
+    "Attach Trial Balance (CSV, XLSX, JSON, TSV)",
+    type=["csv", "xlsx", "xls", "xlsm", "json", "tsv", "txt"],
+)
+uploaded_entities = st.file_uploader(
+    "Attach Entities (optional CSV/JSON)",
+    type=["csv", "xlsx", "json"],
+)
+
+if uploaded_tb is not None:
+    tb_df = load_uploaded_table(uploaded_tb)
+    if uploaded_entities is not None:
+        entities_df = load_uploaded_table(uploaded_entities)
+    else:
+        # Fallback: infer unique entities from entity_id column
+        eids = sorted(tb_df["entity_id"].dropna().astype(str).unique().tolist())
+        entities_df = pd.DataFrame([
+            {"entity_id": eid, "currency": "GBP", "ownership_pct": 1.0, "is_parent": i == 0}
+            for i, eid in enumerate(eids)
+        ])
+
+    if st.button("Run Consolidation on Attached File"):
+        result = consolidate_and_verify(entities_df, tb_df, fx_rates={"GBP": 1.0, "USD": 0.8})
+        st.session_state["latest_consolidation"] = {
+            "passed": result.passed,
+            "checks": result.checks,
+            "summary": result.summary,
+            "ratios": result.ratios,
+        }
+        st.json(st.session_state["latest_consolidation"])
