@@ -275,53 +275,140 @@ if prompt:
             )
 
 # --- File Upload Consolidation (outside chat loop) ---
-st.divider()
-st.subheader("Direct File Consolidation")
+MAX_ATTACHMENT_CHARS = 12000
 
-uploaded_tb = st.file_uploader(
-    "Attach Trial Balance (CSV, XLSX, JSON, TSV)",
-    type=["csv", "xlsx", "xls", "xlsm", "json", "tsv", "txt"],
-)
-uploaded_entities = st.file_uploader(
-    "Attach Entities (optional CSV/JSON)",
-    type=["csv", "xlsx", "json"],
-)
 
-if uploaded_tb is not None:
+def extract_attachment_context(uploaded_file) -> dict:
+    name = uploaded_file.name
+    lower = name.lower()
+    raw = uploaded_file.getvalue()
+    size_kb = round(len(raw) / 1024, 1)
+
+    meta = {
+        "filename": name,
+        "size_kb": size_kb,
+        "kind": "unknown",
+        "preview": "",
+        "dataframe": None,
+    }
+
     try:
-        tb_df = load_uploaded_table(uploaded_tb)
-        if uploaded_entities is not None:
-            entities_df = load_uploaded_table(uploaded_entities)
-        elif "entity_id" in tb_df.columns:
-            eids = sorted(tb_df["entity_id"].dropna().astype(str).unique().tolist())
-            entities_df = pd.DataFrame(
-                [
-                    {
-                        "entity_id": eid,
-                        "currency": "GBP",
-                        "ownership_pct": 1.0,
-                        "is_parent": i == 0,
-                    }
-                    for i, eid in enumerate(eids)
-                ]
-            )
-        else:
-            entities_df = pd.DataFrame(
-                [{"entity_id": "PARENT", "currency": "GBP", "ownership_pct": 1.0, "is_parent": True}]
-            )
+        if lower.endswith((".csv", ".tsv")):
+            sep = "\t" if lower.endswith(".tsv") else ","
+            df = pd.read_csv(pd.io.common.BytesIO(raw), sep=sep)
+            meta["kind"] = "table"
+            meta["dataframe"] = df
+            meta["preview"] = (
+                f"Columns: {list(df.columns)} | Shape: {df.shape}\n"
+                f"{df.head(25).to_markdown(index=False)}"
+            )[:MAX_ATTACHMENT_CHARS]
+            return meta
 
-        if st.button("Run Consolidation on Attached File"):
-            result = consolidate_and_verify(
-                entities_df,
-                tb_df,
-                fx_rates={"GBP": 1.0, "USD": 0.8},
-            )
-            st.session_state["latest_consolidation"] = {
-                "passed": result.passed,
-                "checks": result.checks,
-                "summary": result.summary,
-                "ratios": result.ratios,
-            }
-            st.json(st.session_state["latest_consolidation"])
+        if lower.endswith((".xlsx", ".xls", ".xlsm")):
+            df = pd.read_excel(pd.io.common.BytesIO(raw))
+            meta["kind"] = "table"
+            meta["dataframe"] = df
+            meta["preview"] = (
+                f"Columns: {list(df.columns)} | Shape: {df.shape}\n"
+                f"{df.head(25).to_markdown(index=False)}"
+            )[:MAX_ATTACHMENT_CHARS]
+            return meta
+
+        if lower.endswith(".json"):
+            text = raw.decode("utf-8", errors="replace")
+            meta["kind"] = "json"
+            meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    meta["dataframe"] = pd.DataFrame(parsed)
+            except Exception:
+                pass
+            return meta
+
+        if lower.endswith(
+            (".txt", ".md", ".log", ".py", ".sql", ".csv", ".yaml", ".yml", ".xml", ".ini")
+        ):
+            meta["kind"] = "text"
+            meta["preview"] = raw.decode("utf-8", errors="replace")[:MAX_ATTACHMENT_CHARS]
+            return meta
+
+        # Best-effort text fallback for unfamiliar extensions
+        text = raw.decode("utf-8", errors="replace")
+        printable_ratio = sum(ch.isprintable() or ch.isspace() for ch in text[:2000]) / max(
+            1, len(text[:2000])
+        )
+        if printable_ratio > 0.85:
+            meta["kind"] = "text_fallback"
+            meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
+        else:
+            meta["kind"] = "binary"
+            meta["preview"] = f"Binary file ({size_kb} KB); no text extractor configured."
+        return meta
     except Exception as exc:
-        st.error(f"File processing failed: {exc}")
+        meta["kind"] = "error"
+        meta["preview"] = f"Could not parse file: {exc}"
+        return meta
+
+
+# --- Universal File Attachment (any format) ---
+st.divider()
+st.subheader("Attach Any File")
+
+uploaded_files = st.file_uploader(
+    "Drop any file to include in the conversation",
+    type=None,
+    accept_multiple_files=True,
+)
+
+if uploaded_files:
+    attachments = [extract_attachment_context(f) for f in uploaded_files]
+    st.session_state["attachments"] = attachments
+
+    for att in attachments:
+        with st.expander(f"{att['filename']} ({att['kind']}, {att['size_kb']} KB)", expanded=False):
+            st.code(att["preview"][:3000] or "(empty)")
+
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("Attach to chat context"):
+            summary_blocks = [
+                f"[Attached file: {a['filename']} | type: {a['kind']} | size: {a['size_kb']} KB]\n{a['preview']}"
+                for a in attachments
+            ]
+            st.session_state.messages.append(
+                {
+                    "role": "user",
+                    "content": "Please review these attached files:\n\n" + "\n\n---\n\n".join(summary_blocks),
+                }
+            )
+            st.success("Attached to chat. Ask a question in the chat box above.")
+            st.rerun()
+
+    with col2:
+        table_atts = [a for a in attachments if a["dataframe"] is not None]
+        if table_atts and st.button("Run TB consolidation on first table"):
+            tb_df = table_atts[0]["dataframe"]
+            if "entity_id" in tb_df.columns:
+                eids = sorted(tb_df["entity_id"].dropna().astype(str).unique().tolist())
+                entities_df = pd.DataFrame(
+                    [
+                        {"entity_id": eid, "currency": "GBP", "ownership_pct": 1.0, "is_parent": i == 0}
+                        for i, eid in enumerate(eids)
+                    ]
+                )
+            else:
+                entities_df = pd.DataFrame(
+                    [{"entity_id": "PARENT", "currency": "GBP", "ownership_pct": 1.0, "is_parent": True}]
+                )
+            res = consolidate_and_verify(entities_df, tb_df, fx_rates={"GBP": 1.0, "USD": 0.8})
+            st.session_state.messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        f"Consolidation ran on `{table_atts[0]['filename']}`:\n"
+                        + json.dumps({"passed": res.passed, "checks": res.checks, "summary": res.summary, "ratios": res.ratios})
+                    ),
+                }
+            )
+            st.rerun()
