@@ -1,11 +1,14 @@
 from datetime import datetime, timezone
 import json
+import pandas as pd
 import streamlit as st
 from openai import OpenAI
 
+from finance_agent import consolidate_and_verify
+
 # --- Config ---
 BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
-MODEL = "nvidia/Nemotron-3_5-Lightning"  # Keep whichever working model ID you already set in GitHub
+MODEL = "nvidia/Nemotron-3_5-Lightning"
 MAX_TOOL_STEPS = 4
 MAX_USER_MESSAGES = 15
 
@@ -21,7 +24,26 @@ TOOLS = [
                 "required": ["record_id"],
             },
         },
-    }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "consolidate_and_ratio_check",
+            "description": (
+                "Consolidate entity trial balances, verify accounting checks, "
+                "and compute financial ratios deterministically."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "entities": {"type": "array", "items": {"type": "object"}},
+                    "trial_balance": {"type": "array", "items": {"type": "object"}},
+                    "fx_rates": {"type": "object"},
+                },
+                "required": ["entities", "trial_balance"],
+            },
+        },
+    },
 ]
 
 
@@ -35,6 +57,23 @@ def run_mock_tool(name: str, args: dict) -> str:
             }
         )
     return json.dumps({"error": "Unknown tool"})
+
+
+def run_finance_tool(args: dict) -> str:
+    try:
+        entities_df = pd.DataFrame(args.get("entities", []))
+        tb_df = pd.DataFrame(args.get("trial_balance", []))
+        fx_rates = args.get("fx_rates")
+        result = consolidate_and_verify(entities_df, tb_df, fx_rates=fx_rates)
+        payload = {
+            "passed": result.passed,
+            "checks": result.checks,
+            "summary": result.summary,
+            "ratios": result.ratios,
+        }
+        return json.dumps(payload)
+    except Exception as exc:
+        return json.dumps({"error": f"Consolidation failed: {exc}"})
 
 
 def require_passcode() -> None:
@@ -64,7 +103,14 @@ require_passcode()
 # --- Session State ---
 if "messages" not in st.session_state:
     st.session_state.messages = [
-        {"role": "system", "content": "You are a helpful test assistant. Use tools when needed."}
+        {
+            "role": "system",
+            "content": (
+                "You are a helpful financial test assistant. Always use "
+                "consolidate_and_ratio_check for consolidation and ratio calculations. "
+                "If passed is false, report the failed checks before any ratios."
+            ),
+        }
     ]
 if "user_messages" not in st.session_state:
     st.session_state.user_messages = 0
@@ -86,7 +132,14 @@ with st.sidebar:
 
     if st.button("Reset chat"):
         st.session_state.messages = [
-            {"role": "system", "content": "You are a helpful test assistant. Use tools when needed."}
+            {
+                "role": "system",
+                "content": (
+                    "You are a helpful financial test assistant. Always use "
+                    "consolidate_and_ratio_check for consolidation and ratio calculations. "
+                    "If passed is false, report the failed checks before any ratios."
+                ),
+            }
         ]
         st.session_state.user_messages = 0
         st.session_state.traces = []
@@ -160,8 +213,12 @@ if prompt:
                 st.session_state.messages.append(msg.model_dump())
                 for tc in msg.tool_calls:
                     args = json.loads(tc.function.arguments or "{}")
-                    result = run_mock_tool(tc.function.name, args)
-                    caption = f"Tool step {step + 1}: `{tc.function.name}({json.dumps(args)})`"
+                    if tc.function.name == "consolidate_and_ratio_check":
+                        result = run_finance_tool(args)
+                    else:
+                        result = run_mock_tool(tc.function.name, args)
+
+                    caption = f"Tool step {step + 1}: `{tc.function.name}`"
                     turn_captions.append(caption)
                     st.caption(caption)
 
@@ -203,19 +260,3 @@ if prompt:
                     "_tool_captions": turn_captions,
                 }
             )
-FINANCE_TOOL = {
-    "type": "function",
-    "function": {
-        "name": "consolidate_and_ratio_check",
-        "description": "Consolidate entity trial balances, verify accounting checks, and compute financial ratios deterministically.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "entities": {"type": "array", "items": {"type": "object"}},
-                "trial_balance": {"type": "array", "items": {"type": "object"}},
-                "fx_rates": {"type": "object"},
-            },
-            "required": ["entities", "trial_balance"],
-        },
-    },
-}
