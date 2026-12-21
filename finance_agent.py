@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
-import json
 from typing import Any
 
 import pandas as pd
@@ -48,18 +47,50 @@ def consolidate_and_verify(
              category, balance (debit positive, credit negative), is_intercompany,
              ic_counterparty_id, fx_type (SPOT|AVG|HIST)
     """
-    fx_rates = {k.upper(): _d(v) for k, v in (fx_rates or {"GBP": 1}).items()}
+    fx_rates = {str(k).upper(): _d(v) for k, v in (fx_rates or {"GBP": 1}).items()}
     checks: list[dict[str, Any]] = []
 
     df = tb_df.copy()
-    df["entity_id"] = df["entity_id"].astype(str)
+    if df.empty:
+        raise ValueError("trial_balance must contain at least one row.")
+
+    for col, default in [
+        ("entity_id", ""),
+        ("account_code", ""),
+        ("account_name", ""),
+        ("statement", "BS"),
+        ("category", "other"),
+        ("balance", 0),
+        ("is_intercompany", False),
+        ("ic_counterparty_id", None),
+        ("fx_type", "SPOT"),
+    ]:
+        if col not in df.columns:
+            df[col] = default
+
+    df["entity_id"] = df["entity_id"].fillna("").astype(str)
+    df["account_code"] = df["account_code"].fillna("").astype(str)
+    df["account_name"] = df["account_name"].fillna("").astype(str)
+    df["statement"] = df["statement"].fillna("BS").astype(str).str.upper()
+    df["category"] = df["category"].fillna("other").astype(str)
     df["balance_dec"] = df["balance"].apply(_d)
     df["is_intercompany"] = df["is_intercompany"].fillna(False).astype(bool)
-    df["fx_type"] = df.get("fx_type", "SPOT").fillna("SPOT").str.upper()
+    df["fx_type"] = df["fx_type"].fillna("SPOT").astype(str).str.upper()
 
     ent = entities_df.copy()
+    if ent.empty:
+        raise ValueError("entities must contain at least one row.")
+    if "entity_id" not in ent.columns:
+        raise ValueError("entities must include entity_id.")
+    if "ownership_pct" not in ent.columns:
+        ent["ownership_pct"] = 1.0
+    if "is_parent" not in ent.columns:
+        ent["is_parent"] = False
+    if "currency" not in ent.columns:
+        ent["currency"] = "GBP"
+
     ent["entity_id"] = ent["entity_id"].astype(str)
-    ent["ownership_dec"] = ent["ownership_pct"].apply(_d)
+    ent["ownership_dec"] = ent["ownership_pct"].fillna(1.0).apply(_d)
     ent_map = ent.set_index("entity_id").to_dict(orient="index")
 
     # 1. Per-entity Trial Balance balance check
@@ -96,7 +127,10 @@ def consolidate_and_verify(
     # 4. Eliminate intercompany lines (retain unmatched variance as an audit flag)
     non_ic_df = df[~df["is_intercompany"]].copy()
     consolidated = (
-        non_ic_df.groupby(["statement", "category", "account_code", "account_name"], as_index=False)["reporting_dec"]
+        non_ic_df.groupby(
+            ["statement", "category", "account_code", "account_name"],
+            as_index=False,
+        )["reporting_dec"]
         .sum()
     )
 
@@ -112,7 +146,9 @@ def consolidate_and_verify(
 
     # 5. Category totals (signs normalized for reporting)
     def cat_sum(stmt: str, cat: str) -> Decimal:
-        sub = consolidated[(consolidated["statement"] == stmt) & (consolidated["category"] == cat)]
+        sub = consolidated[
+            (consolidated["statement"] == stmt) & (consolidated["category"] == cat)
+        ]
         return sub["reporting_dec"].sum() if not sub.empty else Decimal("0")
 
     revenue = -cat_sum("IS", "revenue")          # credits -> positive
@@ -156,7 +192,9 @@ def consolidate_and_verify(
             own = meta["ownership_dec"]
             sub_is = df[(df["entity_id"] == eid) & (df["statement"] == "IS")]
             sub_rev = -sub_is[sub_is["category"] == "revenue"]["reporting_dec"].sum()
-            sub_cost = sub_is[sub_is["category"].isin(["cogs", "opex", "interest_expense", "tax_expense"])]["reporting_dec"].sum()
+            sub_cost = sub_is[
+                sub_is["category"].isin(["cogs", "opex", "interest_expense", "tax_expense"])
+            ]["reporting_dec"].sum()
             sub_ni = sub_rev - sub_cost
             nci_net_income += sub_ni * (Decimal("1") - own)
 
