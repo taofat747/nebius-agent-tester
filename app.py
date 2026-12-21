@@ -6,7 +6,7 @@ client = OpenAI(
     base_url="https://api.tokenfactory.nebius.com/v1/",
     api_key=st.secrets["NEBIUS_API_KEY"],
 )
-MODEL = "openai/gpt-oss-20b"
+MODEL = "nvidia/Nemotron-3_5-Lightning"
 MAX_TOOL_STEPS = 4
 
 TOOLS = [
