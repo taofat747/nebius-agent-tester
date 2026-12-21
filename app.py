@@ -436,3 +436,5 @@ if st.session_state.get("workbook_bytes"):
         file_name="financial_statements.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
     )
+else:
+    st.caption("No Excel workbook generated yet—run consolidation first.")
