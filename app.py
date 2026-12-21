@@ -4,13 +4,15 @@ import pandas as pd
 import streamlit as st
 from openai import OpenAI
 
-from finance_agent import consolidate_and_verify
+from finance_agent import build_live_formula_workbook, consolidate_and_verify
 
 # --- Config ---
 BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
 MODEL = "nvidia/Nemotron-3_5-Lightning"
 MAX_TOOL_STEPS = 4
 MAX_USER_MESSAGES = 15
+MAX_ATTACHMENT_CHARS = 12000
+DEFAULT_FX_RATES = {"GBP": 1.0, "USD": 0.8}
 
 TOOLS = [
     {
@@ -47,17 +49,79 @@ TOOLS = [
 ]
 
 
-def load_uploaded_table(uploaded_file) -> pd.DataFrame:
-    name = uploaded_file.name.lower()
-    if name.endswith(".csv"):
-        return pd.read_csv(uploaded_file)
-    if name.endswith((".tsv", ".txt")):
-        return pd.read_csv(uploaded_file, sep=None, engine="python")
-    if name.endswith((".xlsx", ".xls", ".xlsm")):
-        return pd.read_excel(uploaded_file)
-    if name.endswith(".json"):
-        return pd.DataFrame(json.load(uploaded_file))
-    raise ValueError(f"Unsupported format for {uploaded_file.name}")
+def _format_df_preview(df: pd.DataFrame, max_rows: int = 25) -> str:
+    sample = df.head(max_rows)
+    try:
+        table_str = sample.to_markdown(index=False)
+    except Exception:
+        table_str = sample.to_string(index=False)
+    return f"Columns: {list(df.columns)} | Shape: {df.shape}\n{table_str}"
+
+
+def extract_attachment_context(uploaded_file) -> dict:
+    name = uploaded_file.name
+    lower = name.lower()
+    raw = uploaded_file.getvalue()
+    size_kb = round(len(raw) / 1024, 1)
+
+    meta = {
+        "filename": name,
+        "size_kb": size_kb,
+        "kind": "unknown",
+        "preview": "",
+        "dataframe": None,
+    }
+
+    try:
+        if lower.endswith((".csv", ".tsv")):
+            sep = "\t" if lower.endswith(".tsv") else ","
+            df = pd.read_csv(pd.io.common.BytesIO(raw), sep=sep)
+            meta["kind"] = "table"
+            meta["dataframe"] = df
+            meta["preview"] = _format_df_preview(df)[:MAX_ATTACHMENT_CHARS]
+            return meta
+
+        if lower.endswith((".xlsx", ".xls", ".xlsm")):
+            df = pd.read_excel(pd.io.common.BytesIO(raw))
+            meta["kind"] = "table"
+            meta["dataframe"] = df
+            meta["preview"] = _format_df_preview(df)[:MAX_ATTACHMENT_CHARS]
+            return meta
+
+        if lower.endswith(".json"):
+            text = raw.decode("utf-8", errors="replace")
+            meta["kind"] = "json"
+            meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
+            try:
+                parsed = json.loads(text)
+                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
+                    meta["dataframe"] = pd.DataFrame(parsed)
+            except Exception:
+                pass
+            return meta
+
+        if lower.endswith(
+            (".txt", ".md", ".log", ".py", ".sql", ".yaml", ".yml", ".xml", ".ini")
+        ):
+            meta["kind"] = "text"
+            meta["preview"] = raw.decode("utf-8", errors="replace")[:MAX_ATTACHMENT_CHARS]
+            return meta
+
+        text = raw.decode("utf-8", errors="replace")
+        printable_ratio = sum(ch.isprintable() or ch.isspace() for ch in text[:2000]) / max(
+            1, len(text[:2000])
+        )
+        if printable_ratio > 0.85:
+            meta["kind"] = "text_fallback"
+            meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
+        else:
+            meta["kind"] = "binary"
+            meta["preview"] = f"Binary file ({size_kb} KB); no text extractor configured."
+        return meta
+    except Exception as exc:
+        meta["kind"] = "error"
+        meta["preview"] = f"Could not parse file: {exc}"
+        return meta
 
 
 def run_mock_tool(name: str, args: dict) -> str:
@@ -74,10 +138,21 @@ def run_mock_tool(name: str, args: dict) -> str:
 
 def run_finance_tool(args: dict) -> str:
     try:
-        entities_df = pd.DataFrame(args.get("entities", []))
-        tb_df = pd.DataFrame(args.get("trial_balance", []))
-        fx_rates = args.get("fx_rates")
+        entities_records = args.get("entities", [])
+        tb_records = args.get("trial_balance", [])
+        fx_rates = args.get("fx_rates") or DEFAULT_FX_RATES
+
+        entities_df = pd.DataFrame(entities_records)
+        tb_df = pd.DataFrame(tb_records)
         result = consolidate_and_verify(entities_df, tb_df, fx_rates=fx_rates)
+
+        if entities_records and tb_records:
+            st.session_state["workbook_bytes"] = build_live_formula_workbook(
+                entities=entities_records,
+                tb_rows=tb_records,
+                fx_rates=fx_rates,
+            )
+
         payload = {
             "passed": result.passed,
             "checks": result.checks,
@@ -113,18 +188,16 @@ def require_passcode() -> None:
 st.set_page_config(page_title="Nebius Agent Tester", page_icon="🤖")
 require_passcode()
 
+SYSTEM_PROMPT = (
+    "You are a helpful financial test assistant. Use consolidate_and_ratio_check "
+    "when trial-balance consolidation is requested; otherwise answer directly from "
+    "the conversation and any attached files. If a workbook has been generated, "
+    "tell the user they can download the Excel file from the app."
+)
+
 # --- Session State ---
 if "messages" not in st.session_state:
-    st.session_state.messages = [
-        {
-            "role": "system",
-            "content": (
-                "You are a helpful financial test assistant. Always use "
-                "consolidate_and_ratio_check for consolidation and ratio calculations. "
-                "If passed is false, report the failed checks before any ratios."
-            ),
-        }
-    ]
+    st.session_state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
 if "user_messages" not in st.session_state:
     st.session_state.user_messages = 0
 if "traces" not in st.session_state:
@@ -144,19 +217,18 @@ with st.sidebar:
     st.metric("Messages remaining", f"{remaining} / {MAX_USER_MESSAGES}")
 
     if st.button("Reset chat"):
-        st.session_state.messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are a helpful financial test assistant. Always use "
-                    "consolidate_and_ratio_check for consolidation and ratio calculations. "
-                    "If passed is false, report the failed checks before any ratios."
-                ),
-            }
-        ]
+        st.session_state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         st.session_state.user_messages = 0
         st.session_state.traces = []
         st.rerun()
+
+    if st.session_state.get("workbook_bytes"):
+        st.download_button(
+            "Download Financial Workbook (.xlsx)",
+            data=st.session_state["workbook_bytes"],
+            file_name="financial_statements.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        )
 
     st.divider()
     st.subheader("Tester Feedback")
@@ -274,83 +346,6 @@ if prompt:
                 }
             )
 
-# --- File Upload Consolidation (outside chat loop) ---
-MAX_ATTACHMENT_CHARS = 12000
-
-
-def extract_attachment_context(uploaded_file) -> dict:
-    name = uploaded_file.name
-    lower = name.lower()
-    raw = uploaded_file.getvalue()
-    size_kb = round(len(raw) / 1024, 1)
-
-    meta = {
-        "filename": name,
-        "size_kb": size_kb,
-        "kind": "unknown",
-        "preview": "",
-        "dataframe": None,
-    }
-
-    try:
-        if lower.endswith((".csv", ".tsv")):
-            sep = "\t" if lower.endswith(".tsv") else ","
-            df = pd.read_csv(pd.io.common.BytesIO(raw), sep=sep)
-            meta["kind"] = "table"
-            meta["dataframe"] = df
-            meta["preview"] = (
-                f"Columns: {list(df.columns)} | Shape: {df.shape}\n"
-                f"{df.head(25).to_markdown(index=False)}"
-            )[:MAX_ATTACHMENT_CHARS]
-            return meta
-
-        if lower.endswith((".xlsx", ".xls", ".xlsm")):
-            df = pd.read_excel(pd.io.common.BytesIO(raw))
-            meta["kind"] = "table"
-            meta["dataframe"] = df
-            meta["preview"] = (
-                f"Columns: {list(df.columns)} | Shape: {df.shape}\n"
-                f"{df.head(25).to_markdown(index=False)}"
-            )[:MAX_ATTACHMENT_CHARS]
-            return meta
-
-        if lower.endswith(".json"):
-            text = raw.decode("utf-8", errors="replace")
-            meta["kind"] = "json"
-            meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list) and parsed and isinstance(parsed[0], dict):
-                    meta["dataframe"] = pd.DataFrame(parsed)
-            except Exception:
-                pass
-            return meta
-
-        if lower.endswith(
-            (".txt", ".md", ".log", ".py", ".sql", ".csv", ".yaml", ".yml", ".xml", ".ini")
-        ):
-            meta["kind"] = "text"
-            meta["preview"] = raw.decode("utf-8", errors="replace")[:MAX_ATTACHMENT_CHARS]
-            return meta
-
-        # Best-effort text fallback for unfamiliar extensions
-        text = raw.decode("utf-8", errors="replace")
-        printable_ratio = sum(ch.isprintable() or ch.isspace() for ch in text[:2000]) / max(
-            1, len(text[:2000])
-        )
-        if printable_ratio > 0.85:
-            meta["kind"] = "text_fallback"
-            meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
-        else:
-            meta["kind"] = "binary"
-            meta["preview"] = f"Binary file ({size_kb} KB); no text extractor configured."
-        return meta
-    except Exception as exc:
-        meta["kind"] = "error"
-        meta["preview"] = f"Could not parse file: {exc}"
-        return meta
-
-
 # --- Universal File Attachment (any format) ---
 st.divider()
 st.subheader("Attach Any File")
@@ -393,7 +388,12 @@ if uploaded_files:
                 eids = sorted(tb_df["entity_id"].dropna().astype(str).unique().tolist())
                 entities_df = pd.DataFrame(
                     [
-                        {"entity_id": eid, "currency": "GBP", "ownership_pct": 1.0, "is_parent": i == 0}
+                        {
+                            "entity_id": eid,
+                            "currency": "GBP",
+                            "ownership_pct": 1.0,
+                            "is_parent": i == 0,
+                        }
                         for i, eid in enumerate(eids)
                     ]
                 )
@@ -401,14 +401,38 @@ if uploaded_files:
                 entities_df = pd.DataFrame(
                     [{"entity_id": "PARENT", "currency": "GBP", "ownership_pct": 1.0, "is_parent": True}]
                 )
-            res = consolidate_and_verify(entities_df, tb_df, fx_rates={"GBP": 1.0, "USD": 0.8})
+
+            entities_records = entities_df.to_dict(orient="records")
+            tb_records = tb_df.to_dict(orient="records")
+
+            res = consolidate_and_verify(entities_df, tb_df, fx_rates=DEFAULT_FX_RATES)
+            st.session_state["workbook_bytes"] = build_live_formula_workbook(
+                entities=entities_records,
+                tb_rows=tb_records,
+                fx_rates=DEFAULT_FX_RATES,
+            )
             st.session_state.messages.append(
                 {
                     "role": "user",
                     "content": (
                         f"Consolidation ran on `{table_atts[0]['filename']}`:\n"
-                        + json.dumps({"passed": res.passed, "checks": res.checks, "summary": res.summary, "ratios": res.ratios})
+                        + json.dumps(
+                            {
+                                "passed": res.passed,
+                                "checks": res.checks,
+                                "summary": res.summary,
+                                "ratios": res.ratios,
+                            }
+                        )
                     ),
                 }
             )
             st.rerun()
+
+if st.session_state.get("workbook_bytes"):
+    st.download_button(
+        "Download Financial Workbook (.xlsx)",
+        data=st.session_state["workbook_bytes"],
+        file_name="financial_statements.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    )
