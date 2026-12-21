@@ -264,15 +264,13 @@ if prompt:
     name = uploaded_file.name.lower()
     if name.endswith(".csv"):
         return pd.read_csv(uploaded_file)
-    if name.endswith(".tsv") or name.endswith(".txt"):
+    if name.endswith((".tsv", ".txt")):
         return pd.read_csv(uploaded_file, sep=None, engine="python")
     if name.endswith((".xlsx", ".xls", ".xlsm")):
         return pd.read_excel(uploaded_file)
     if name.endswith(".json"):
         return pd.DataFrame(json.load(uploaded_file))
     raise ValueError(f"Unsupported format for {uploaded_file.name}")
-
-
 uploaded_tb = st.file_uploader(
     "Attach Trial Balance (CSV, XLSX, JSON, TSV)",
     type=["csv", "xlsx", "xls", "xlsm", "json", "tsv", "txt"],
