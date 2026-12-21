@@ -47,6 +47,19 @@ TOOLS = [
 ]
 
 
+def load_uploaded_table(uploaded_file) -> pd.DataFrame:
+    name = uploaded_file.name.lower()
+    if name.endswith(".csv"):
+        return pd.read_csv(uploaded_file)
+    if name.endswith((".tsv", ".txt")):
+        return pd.read_csv(uploaded_file, sep=None, engine="python")
+    if name.endswith((".xlsx", ".xls", ".xlsm")):
+        return pd.read_excel(uploaded_file)
+    if name.endswith(".json"):
+        return pd.DataFrame(json.load(uploaded_file))
+    raise ValueError(f"Unsupported format for {uploaded_file.name}")
+
+
 def run_mock_tool(name: str, args: dict) -> str:
     if name == "lookup_sample_record":
         return json.dumps(
@@ -260,17 +273,11 @@ if prompt:
                     "_tool_captions": turn_captions,
                 }
             )
-            def load_uploaded_table(uploaded_file) -> pd.DataFrame:
-    name = uploaded_file.name.lower()
-    if name.endswith(".csv"):
-        return pd.read_csv(uploaded_file)
-    if name.endswith((".tsv", ".txt")):
-        return pd.read_csv(uploaded_file, sep=None, engine="python")
-    if name.endswith((".xlsx", ".xls", ".xlsm")):
-        return pd.read_excel(uploaded_file)
-    if name.endswith(".json"):
-        return pd.DataFrame(json.load(uploaded_file))
-    raise ValueError(f"Unsupported format for {uploaded_file.name}")
+
+# --- File Upload Consolidation (outside chat loop) ---
+st.divider()
+st.subheader("Direct File Consolidation")
+
 uploaded_tb = st.file_uploader(
     "Attach Trial Balance (CSV, XLSX, JSON, TSV)",
     type=["csv", "xlsx", "xls", "xlsm", "json", "tsv", "txt"],
@@ -281,23 +288,40 @@ uploaded_entities = st.file_uploader(
 )
 
 if uploaded_tb is not None:
-    tb_df = load_uploaded_table(uploaded_tb)
-    if uploaded_entities is not None:
-        entities_df = load_uploaded_table(uploaded_entities)
-    else:
-        # Fallback: infer unique entities from entity_id column
-        eids = sorted(tb_df["entity_id"].dropna().astype(str).unique().tolist())
-        entities_df = pd.DataFrame([
-            {"entity_id": eid, "currency": "GBP", "ownership_pct": 1.0, "is_parent": i == 0}
-            for i, eid in enumerate(eids)
-        ])
+    try:
+        tb_df = load_uploaded_table(uploaded_tb)
+        if uploaded_entities is not None:
+            entities_df = load_uploaded_table(uploaded_entities)
+        elif "entity_id" in tb_df.columns:
+            eids = sorted(tb_df["entity_id"].dropna().astype(str).unique().tolist())
+            entities_df = pd.DataFrame(
+                [
+                    {
+                        "entity_id": eid,
+                        "currency": "GBP",
+                        "ownership_pct": 1.0,
+                        "is_parent": i == 0,
+                    }
+                    for i, eid in enumerate(eids)
+                ]
+            )
+        else:
+            entities_df = pd.DataFrame(
+                [{"entity_id": "PARENT", "currency": "GBP", "ownership_pct": 1.0, "is_parent": True}]
+            )
 
-    if st.button("Run Consolidation on Attached File"):
-        result = consolidate_and_verify(entities_df, tb_df, fx_rates={"GBP": 1.0, "USD": 0.8})
-        st.session_state["latest_consolidation"] = {
-            "passed": result.passed,
-            "checks": result.checks,
-            "summary": result.summary,
-            "ratios": result.ratios,
-        }
-        st.json(st.session_state["latest_consolidation"])
+        if st.button("Run Consolidation on Attached File"):
+            result = consolidate_and_verify(
+                entities_df,
+                tb_df,
+                fx_rates={"GBP": 1.0, "USD": 0.8},
+            )
+            st.session_state["latest_consolidation"] = {
+                "passed": result.passed,
+                "checks": result.checks,
+                "summary": result.summary,
+                "ratios": result.ratios,
+            }
+            st.json(st.session_state["latest_consolidation"])
+    except Exception as exc:
+        st.error(f"File processing failed: {exc}")
