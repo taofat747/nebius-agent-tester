@@ -203,3 +203,19 @@ if prompt:
                     "_tool_captions": turn_captions,
                 }
             )
+FINANCE_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "consolidate_and_ratio_check",
+        "description": "Consolidate entity trial balances, verify accounting checks, and compute financial ratios deterministically.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "entities": {"type": "array", "items": {"type": "object"}},
+                "trial_balance": {"type": "array", "items": {"type": "object"}},
+                "fx_rates": {"type": "object"},
+            },
+            "required": ["entities", "trial_balance"],
+        },
+    },
+}
