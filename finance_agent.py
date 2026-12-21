@@ -1,3 +1,6 @@
+from io import BytesIO
+from openpyxl import Workbook
+from openpyxl.utils import get_column_letter
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -301,3 +304,113 @@ def consolidate_and_verify(
         summary=summary,
         ratios=ratios,
     )
+def build_live_formula_workbook(
+    entities: list[dict[str, Any]],
+    tb_rows: list[dict[str, Any]],
+    fx_rates: dict[str, float] | None = None,
+) -> bytes:
+    """Build a multi-sheet .xlsx workbook with live Excel formulas."""
+    rates = {str(k).upper(): float(v) for k, v in (fx_rates or {"GBP": 1.0, "USD": 0.8}).items()}
+    wb = Workbook()
+
+    # 1. Assumptions & FX
+    ws_fx = wb.active
+    ws_fx.title = "Assumptions"
+    ws_fx.append(["Currency", "FX_Rate"])
+    fx_row_map: dict[str, int] = {}
+    for idx, (ccy, rate) in enumerate(rates.items(), start=2):
+        ws_fx.append([ccy, rate])
+        fx_row_map[ccy] = idx
+
+    # 2. Trial Balance (raw inputs + live FX translation formula)
+    ws_tb = wb.create_sheet("Trial_Balance")
+    ws_tb.append([
+        "entity_id",
+        "currency",
+        "account_code",
+        "account_name",
+        "statement",
+        "category",
+        "balance_local",
+        "fx_rate",
+        "balance_reporting",
+    ])
+
+    ent_ccy = {
+        str(e.get("entity_id", "")): str(e.get("currency", "GBP")).upper()
+        for e in entities
+    }
+
+    for r_idx, row in enumerate(tb_rows, start=2):
+        eid = str(row.get("entity_id", ""))
+        ccy = ent_ccy.get(eid, "GBP")
+        fx_cell = f"Assumptions!$B${fx_row_map.get(ccy, 2)}"
+        ws_tb.append([
+            eid,
+            ccy,
+            row.get("account_code", ""),
+            row.get("account_name", ""),
+            str(row.get("statement", "BS")).upper(),
+            str(row.get("category", "other")),
+            float(row.get("balance", 0) or 0),
+            f"={fx_cell}",
+            f"=G{r_idx}*H{r_idx}",
+        ])
+
+    last_row = max(2, len(tb_rows) + 1)
+
+    # 3. Statements & Live Formulas
+    ws_fs = wb.create_sheet("Statements")
+    ws_fs.append(["Line Item", "Amount (Reporting)", "Formula / Notes"])
+
+    def sumifs_formula(stmt: str, cat: str, negate: bool = False) -> str:
+        expr = (
+            f'SUMIFS(Trial_Balance!$I$2:$I${last_row},'
+            f'Trial_Balance!$E$2:$E${last_row},"{stmt}",'
+            f'Trial_Balance!$F$2:$F${last_row},"{cat}")'
+        )
+        return f"=-({expr})" if negate else f"={expr}"
+
+    lines = [
+        ("Revenue", sumifs_formula("IS", "revenue", negate=True), "Credits normalized positive"),
+        ("COGS", sumifs_formula("IS", "cogs", negate=False), "Debits positive"),
+        ("Gross Profit", "=B2-B3", "Revenue - COGS"),
+        ("OpEx", sumifs_formula("IS", "opex", negate=False), ""),
+        ("EBIT", "=B4-B5", "Gross Profit - OpEx"),
+        ("Interest Expense", sumifs_formula("IS", "interest_expense", negate=False), ""),
+        ("Tax Expense", sumifs_formula("IS", "tax_expense", negate=False), ""),
+        ("Net Income", "=B6-B7-B8", "EBIT - Interest - Tax"),
+        ("Cash", sumifs_formula("BS", "cash", negate=False), ""),
+        ("Accounts Receivable", sumifs_formula("BS", "accounts_receivable", negate=False), ""),
+        ("Inventory", sumifs_formula("BS", "inventory", negate=False), ""),
+        ("Total Assets", "=SUM(B10:B12)", "Expand range if adding PPE/other assets"),
+        ("Accounts Payable", sumifs_formula("BS", "accounts_payable", negate=True), ""),
+        ("Long-Term Debt", sumifs_formula("BS", "long_term_debt", negate=True), ""),
+        ("Total Liabilities", "=B14+B15", ""),
+        ("Opening Equity", sumifs_formula("BS", "equity", negate=True), ""),
+        ("Total Equity", "=B17+B9", "Opening Equity + Net Income"),
+        ("Balance Check (A - L - E)", "=B13-(B16+B18)", "Should equal 0"),
+    ]
+
+    bold_labels = {
+        "Gross Profit",
+        "EBIT",
+        "Net Income",
+        "Total Assets",
+        "Total Liabilities",
+        "Total Equity",
+    }
+
+    for row_num, (label, formula, note) in enumerate(lines, start=2):
+        ws_fs.append([label, formula, note])
+        if label in bold_labels:
+            ws_fs[f"A{row_num}"].font = ws_fs[f"A{row_num}"].font.copy(bold=True)
+
+    for ws in (ws_fx, ws_tb, ws_fs):
+        for col_idx in range(1, ws.max_column + 1):
+            col_letter = get_column_letter(col_idx)
+            ws.column_dimensions[col_letter].width = 24
+
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()
