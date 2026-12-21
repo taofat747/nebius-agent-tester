@@ -1,13 +1,13 @@
+from datetime import datetime, timezone
 import json
 import streamlit as st
 from openai import OpenAI
 
-client = OpenAI(
-    base_url="https://api.tokenfactory.nebius.com/v1/",
-    api_key=st.secrets["NEBIUS_API_KEY"],
-)
-MODEL = "nvidia/Nemotron-3_5-Lightning"
+# --- Config ---
+BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
+MODEL = "nvidia/Nemotron-3_5-Lightning"  # Keep whichever working model ID you already set in GitHub
 MAX_TOOL_STEPS = 4
+MAX_USER_MESSAGES = 15
 
 TOOLS = [
     {
@@ -24,39 +24,182 @@ TOOLS = [
     }
 ]
 
+
 def run_mock_tool(name: str, args: dict) -> str:
     if name == "lookup_sample_record":
-        return json.dumps({"record_id": args.get("record_id"), "status": "verified"})
+        return json.dumps(
+            {
+                "record_id": args.get("record_id"),
+                "status": "verified",
+                "note": "Mock test data",
+            }
+        )
     return json.dumps({"error": "Unknown tool"})
 
-st.title("Nebius Agent Tester")
+
+def require_passcode() -> None:
+    expected = st.secrets.get("APP_PASSCODE")
+    if not expected:
+        st.warning("No APP_PASSCODE set in Streamlit Secrets. Add one before sharing externally.")
+        return
+
+    if st.session_state.get("authenticated"):
+        return
+
+    st.title("Nebius Agent Tester")
+    st.caption("Enter the tester passcode to continue.")
+    code = st.text_input("Access passcode", type="password")
+    if st.button("Unlock"):
+        if code == expected:
+            st.session_state["authenticated"] = True
+            st.rerun()
+        else:
+            st.error("Incorrect passcode.")
+    st.stop()
+
+
+st.set_page_config(page_title="Nebius Agent Tester", page_icon="🤖")
+require_passcode()
+
+# --- Session State ---
 if "messages" not in st.session_state:
-    st.session_state.messages = [{"role": "system", "content": "You are a helpful test assistant."}]
+    st.session_state.messages = [
+        {"role": "system", "content": "You are a helpful test assistant. Use tools when needed."}
+    ]
+if "user_messages" not in st.session_state:
+    st.session_state.user_messages = 0
+if "traces" not in st.session_state:
+    st.session_state.traces = []
+if "feedback" not in st.session_state:
+    st.session_state.feedback = []
+
+client = OpenAI(
+    base_url=BASE_URL,
+    api_key=st.secrets["NEBIUS_API_KEY"],
+)
+
+# --- Sidebar: Usage, Feedback & Export ---
+with st.sidebar:
+    st.header("Session Controls")
+    remaining = max(0, MAX_USER_MESSAGES - st.session_state.user_messages)
+    st.metric("Messages remaining", f"{remaining} / {MAX_USER_MESSAGES}")
+
+    if st.button("Reset chat"):
+        st.session_state.messages = [
+            {"role": "system", "content": "You are a helpful test assistant. Use tools when needed."}
+        ]
+        st.session_state.user_messages = 0
+        st.session_state.traces = []
+        st.rerun()
+
+    st.divider()
+    st.subheader("Tester Feedback")
+    rating = st.radio("Rating", ["Helpful", "Needs work", "Broken"], horizontal=True)
+    notes = st.text_area("What happened?", placeholder="Wrong tool call, hallucination, confusing reply...")
+    if st.button("Save feedback"):
+        st.session_state.feedback.append(
+            {
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "rating": rating,
+                "notes": notes.strip(),
+                "user_messages_used": st.session_state.user_messages,
+            }
+        )
+        st.success("Feedback saved to this session.")
+
+    export_payload = {
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "model": MODEL,
+        "user_messages_used": st.session_state.user_messages,
+        "max_user_messages": MAX_USER_MESSAGES,
+        "messages": st.session_state.messages,
+        "tool_traces": st.session_state.traces,
+        "feedback": st.session_state.feedback,
+    }
+    st.download_button(
+        label="Download feedback JSON",
+        data=json.dumps(export_payload, indent=2),
+        file_name="nebius_agent_feedback.json",
+        mime="application/json",
+    )
+
+# --- Main Chat ---
+st.title("Nebius Agent Tester")
 
 for msg in st.session_state.messages:
-    if msg.get("role") in ("user", "assistant") and msg.get("content"):
-        with st.chat_message(msg["role"]):
-            st.markdown(msg["content"])
+    role = msg.get("role")
+    content = msg.get("content")
+    if role in ("user", "assistant") and content:
+        with st.chat_message(role):
+            st.markdown(content)
+            for trace in msg.get("_tool_captions", []):
+                st.caption(trace)
 
-if prompt := st.chat_input("Ask the agent something..."):
+if st.session_state.user_messages >= MAX_USER_MESSAGES:
+    st.info("You have reached the message limit for this session. Use 'Reset chat' in the sidebar to start over.")
+    st.stop()
+
+prompt = st.chat_input("Ask the agent something...")
+if prompt:
+    st.session_state.user_messages += 1
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
     with st.chat_message("assistant"):
-        for _ in range(MAX_TOOL_STEPS):
-            resp = client.chat.completions.create(model=MODEL, messages=st.session_state.messages, tools=TOOLS)
+        turn_captions = []
+        for step in range(MAX_TOOL_STEPS):
+            resp = client.chat.completions.create(
+                model=MODEL,
+                messages=st.session_state.messages,
+                tools=TOOLS,
+            )
             msg = resp.choices[0].message
+
             if msg.tool_calls:
                 st.session_state.messages.append(msg.model_dump())
                 for tc in msg.tool_calls:
                     args = json.loads(tc.function.arguments or "{}")
                     result = run_mock_tool(tc.function.name, args)
-                    st.session_state.messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
+                    caption = f"Tool step {step + 1}: `{tc.function.name}({json.dumps(args)})`"
+                    turn_captions.append(caption)
+                    st.caption(caption)
+
+                    st.session_state.traces.append(
+                        {
+                            "timestamp": datetime.now(timezone.utc).isoformat(),
+                            "step": step + 1,
+                            "tool": tc.function.name,
+                            "arguments": args,
+                            "result": json.loads(result),
+                        }
+                    )
+                    st.session_state.messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "content": result,
+                        }
+                    )
                 continue
+
             reply = msg.content or ""
             st.markdown(reply)
-            st.session_state.messages.append({"role": "assistant", "content": reply})
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": reply,
+                    "_tool_captions": turn_captions,
+                }
+            )
             break
         else:
-            st.warning("Stopped: reached max tool steps.")
+            warning = "Stopped: reached max tool steps."
+            st.warning(warning)
+            st.session_state.messages.append(
+                {
+                    "role": "assistant",
+                    "content": warning,
+                    "_tool_captions": turn_captions,
+                }
+            )
