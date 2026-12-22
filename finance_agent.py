@@ -756,6 +756,6 @@ def apply_workbook_operations(
                 t_rows = table.get("rows", [])
                 start_row = 7
                 if table.get("title"):
-    ws.cell(row=6, column=1, value=table["title"]).font = Font(
-        bold=True, size=12, color="1F4E78"
-    )
+                    ws.cell(row=6, column=1, value=table["title"]).font = Font(
+                        bold=True, size=12, color="1F4E78"
+                    )
