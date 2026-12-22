@@ -552,4 +552,5 @@ def build_fpa_model_workbook(
 
 def apply_workbook_operations(
     excel_bytes: bytes | None,
-    operations: list[dict[str, Any
+    operations: list[dict[str, Any]],
+) -> tuple[bytes, dict[str, Any]]:
