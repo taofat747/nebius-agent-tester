@@ -1,10 +1,15 @@
 from datetime import datetime, timezone
 import json
+import re
 import pandas as pd
 import streamlit as st
 from openai import OpenAI
 
-from finance_agent import build_live_formula_workbook, consolidate_and_verify
+from finance_agent import (
+    apply_workbook_operations,
+    build_live_formula_workbook,
+    consolidate_and_verify,
+)
 
 # --- Config ---
 BASE_URL = "https://api.tokenfactory.nebius.com/v1/"
@@ -46,6 +51,39 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_workbook_structure",
+            "description": (
+                "Edit an uploaded .xlsx workbook (or create a new one) using live Excel "
+                "formulas: create/delete/rename sheets, add/fill calculated columns, "
+                "set cells, write rows, format ranges, and build dashboards with charts."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "filename": {
+                        "type": "string",
+                        "description": "Uploaded .xlsx filename to edit (omit to use the first uploaded .xlsx).",
+                    },
+                    "output_filename": {
+                        "type": "string",
+                        "description": "Desired output .xlsx filename (e.g. 'worked_model.xlsx').",
+                    },
+                    "operations": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": (
+                            "List of declarative ops: create_sheet, delete_sheet, rename_sheet, "
+                            "add_columns, fill_column, set_cells, write_rows, format_range, build_dashboard."
+                        ),
+                    },
+                },
+                "required": ["operations"],
+            },
+        },
+    },
 ]
 
 
@@ -56,6 +94,15 @@ def _format_df_preview(df: pd.DataFrame, max_rows: int = 25) -> str:
     except Exception:
         table_str = sample.to_string(index=False)
     return f"Columns: {list(df.columns)} | Shape: {df.shape}\n{table_str}"
+
+
+def _strip_fake_excel_links(text: str) -> str:
+    """Remove hallucinated markdown links/attachments pointing to .xlsx files."""
+    if not text:
+        return text
+    cleaned = re.sub(r"\[[^\]]*\.xlsx\]\([^)]*\)", "", text, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[[^\]]*\.xlsx\]", "", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
 
 
 def extract_attachment_context(uploaded_file) -> dict:
@@ -70,6 +117,7 @@ def extract_attachment_context(uploaded_file) -> dict:
         "kind": "unknown",
         "preview": "",
         "dataframe": None,
+        "raw_bytes": None,
     }
 
     try:
@@ -86,6 +134,8 @@ def extract_attachment_context(uploaded_file) -> dict:
             meta["kind"] = "table"
             meta["dataframe"] = df
             meta["preview"] = _format_df_preview(df)[:MAX_ATTACHMENT_CHARS]
+            if lower.endswith((".xlsx", ".xlsm")):
+                meta["raw_bytes"] = raw
             return meta
 
         if lower.endswith(".json"):
@@ -108,9 +158,9 @@ def extract_attachment_context(uploaded_file) -> dict:
             return meta
 
         text = raw.decode("utf-8", errors="replace")
-        printable_ratio = sum(ch.isprintable() or ch.isspace() for ch in text[:2000]) / max(
-            1, len(text[:2000])
-        )
+        printable_ratio = sum(
+            ch.isprintable() or ch.isspace() for ch in text[:2000]
+        ) / max(1, len(text[:2000]))
         if printable_ratio > 0.85:
             meta["kind"] = "text_fallback"
             meta["preview"] = text[:MAX_ATTACHMENT_CHARS]
@@ -164,6 +214,63 @@ def run_finance_tool(args: dict) -> str:
         return json.dumps({"error": f"Consolidation failed: {exc}"})
 
 
+def run_excel_formula_tool(args: dict) -> str:
+    uploads = st.session_state.get("excel_uploads") or {}
+    filename = args.get("filename")
+    excel_bytes = None
+    if filename and filename in uploads:
+        excel_bytes = uploads[filename]
+    elif uploads:
+        filename = next(iter(uploads.keys()))
+        excel_bytes = uploads[filename]
+
+    operations = args.get("operations") or []
+    if not operations:
+        return json.dumps({"error": "No operations provided."})
+
+    try:
+        worked_bytes, report = apply_workbook_operations(
+            excel_bytes=excel_bytes,
+            operations=operations,
+        )
+        base_name = filename or "workbook.xlsx"
+        out_name = args.get("output_filename") or re.sub(
+            r"\.xlsx$", "_worked.xlsx", base_name, flags=re.IGNORECASE
+        )
+        if not out_name.lower().endswith(".xlsx"):
+            out_name += ".xlsx"
+
+        st.session_state["worked_workbook_bytes"] = worked_bytes
+        st.session_state["worked_workbook_name"] = out_name
+        return json.dumps({"status": "ok", "output_filename": out_name, "report": report})
+    except Exception as exc:
+        return json.dumps({"error": f"Workbook edit failed: {exc}"})
+
+
+def render_workbook_download(key_suffix: str) -> None:
+    worked_bytes = st.session_state.get("worked_workbook_bytes")
+    wb_bytes = st.session_state.get("workbook_bytes")
+
+    if worked_bytes:
+        st.download_button(
+            "Download Worked Workbook (.xlsx)",
+            data=worked_bytes,
+            file_name=st.session_state.get("worked_workbook_name", "worked_workbook.xlsx"),
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_worked_{key_suffix}",
+        )
+    elif wb_bytes:
+        st.download_button(
+            "Download Financial Workbook (.xlsx)",
+            data=wb_bytes,
+            file_name="financial_statements.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dl_wb_{key_suffix}",
+        )
+    else:
+        st.caption("No Excel workbook generated yet—run consolidation or ask the agent to build/edit a workbook.")
+
+
 def require_passcode() -> None:
     expected = st.secrets.get("APP_PASSCODE")
     if not expected:
@@ -189,10 +296,12 @@ st.set_page_config(page_title="Nebius Agent Tester", page_icon="🤖")
 require_passcode()
 
 SYSTEM_PROMPT = (
-    "You are a helpful financial test assistant. Use consolidate_and_ratio_check "
-    "when trial-balance consolidation is requested; otherwise answer directly from "
-    "the conversation and any attached files. If a workbook has been generated, "
-    "tell the user they can download the Excel file from the app."
+    "You are a helpful financial test assistant. "
+    "Use consolidate_and_ratio_check when trial-balance consolidation is requested. "
+    "Use edit_workbook_structure when the user asks to perform calculations inside an "
+    "uploaded Excel file, add/recreate sheets, add calculated columns, or build dashboards. "
+    "NEVER output markdown file links (like [file.xlsx]) or claim a file is attached to "
+    "the message; refer users only to the app's Download Workbook button."
 )
 
 # --- Session State ---
@@ -204,6 +313,8 @@ if "traces" not in st.session_state:
     st.session_state.traces = []
 if "feedback" not in st.session_state:
     st.session_state.feedback = []
+if "excel_uploads" not in st.session_state:
+    st.session_state.excel_uploads = {}
 
 client = OpenAI(
     base_url=BASE_URL,
@@ -220,20 +331,20 @@ with st.sidebar:
         st.session_state.messages = [{"role": "system", "content": SYSTEM_PROMPT}]
         st.session_state.user_messages = 0
         st.session_state.traces = []
+        st.session_state.pop("workbook_bytes", None)
+        st.session_state.pop("worked_workbook_bytes", None)
+        st.session_state.pop("worked_workbook_name", None)
         st.rerun()
 
-    if st.session_state.get("workbook_bytes"):
-        st.download_button(
-            "Download Financial Workbook (.xlsx)",
-            data=st.session_state["workbook_bytes"],
-            file_name="financial_statements.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        )
+    render_workbook_download("sidebar")
 
     st.divider()
     st.subheader("Tester Feedback")
     rating = st.radio("Rating", ["Helpful", "Needs work", "Broken"], horizontal=True)
-    notes = st.text_area("What happened?", placeholder="Wrong tool call, hallucination, confusing reply...")
+    notes = st.text_area(
+        "What happened?",
+        placeholder="Wrong tool call, hallucination, confusing reply...",
+    )
     if st.button("Save feedback"):
         st.session_state.feedback.append(
             {
@@ -300,6 +411,8 @@ if prompt:
                     args = json.loads(tc.function.arguments or "{}")
                     if tc.function.name == "consolidate_and_ratio_check":
                         result = run_finance_tool(args)
+                    elif tc.function.name == "edit_workbook_structure":
+                        result = run_excel_formula_tool(args)
                     else:
                         result = run_mock_tool(tc.function.name, args)
 
@@ -325,7 +438,7 @@ if prompt:
                     )
                 continue
 
-            reply = msg.content or ""
+            reply = _strip_fake_excel_links(msg.content or "")
             st.markdown(reply)
             st.session_state.messages.append(
                 {
@@ -359,6 +472,11 @@ uploaded_files = st.file_uploader(
 if uploaded_files:
     attachments = [extract_attachment_context(f) for f in uploaded_files]
     st.session_state["attachments"] = attachments
+
+    # Keep raw .xlsx bytes available for edit_workbook_structure
+    for att in attachments:
+        if att.get("raw_bytes"):
+            st.session_state["excel_uploads"][att["filename"]] = att["raw_bytes"]
 
     for att in attachments:
         with st.expander(f"{att['filename']} ({att['kind']}, {att['size_kb']} KB)", expanded=False):
@@ -429,39 +547,4 @@ if uploaded_files:
             )
             st.rerun()
 
-if st.session_state.get("workbook_bytes"):
-    st.download_button(
-        "Download Financial Workbook (.xlsx)",
-        data=st.session_state["workbook_bytes"],
-        file_name="financial_statements.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    )
-else:
-    st.caption("No Excel workbook generated yet—run consolidation first.")
-def run_excel_formula_tool(args: dict) -> str:
-    uploads = st.session_state.get("excel_uploads") or {}
-    if not uploads:
-        return json.dumps({"error": "No .xlsx file is currently uploaded."})
-
-    filename = args.get("filename")
-    if not filename or filename not in uploads:
-        filename = next(iter(uploads.keys()))
-
-    edits = args.get("edits") or []
-    if not edits:
-        return json.dumps({"error": "No formula edits provided."})
-
-    try:
-        worked_bytes, report = apply_excel_formula_edits(
-            excel_bytes=uploads[filename],
-            edits=edits,
-        )
-        out_name = args.get("output_filename") or filename.replace(".xlsx", "_worked.xlsx")
-        if not out_name.lower().endswith(".xlsx"):
-            out_name += ".xlsx"
-
-        st.session_state["worked_workbook_bytes"] = worked_bytes
-        st.session_state["worked_workbook_name"] = out_name
-        return json.dumps({"status": "ok", "output_filename": out_name, "report": report})
-    except Exception as exc:
-        return json.dumps({"error": f"Workbook edit failed: {exc}"})
+render_workbook_download("main")
