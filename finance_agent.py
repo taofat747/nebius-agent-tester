@@ -446,3 +446,112 @@ def apply_workbook_operations(
         "applied": applied,
         "errors": errors,
     }
+from dataclasses import dataclass
+import pandas as pd
+
+
+@dataclass
+class ConsolidationResult:
+    passed: bool
+    checks: dict[str, Any]
+    summary: dict[str, Any]
+    ratios: dict[str, Any]
+
+
+def consolidate_and_verify(
+    entities_df: pd.DataFrame,
+    tb_df: pd.DataFrame,
+    fx_rates: dict[str, float] | None = None,
+) -> ConsolidationResult:
+    rates = {
+        str(k).upper(): float(v)
+        for k, v in (fx_rates or {"GBP": 1.0, "USD": 0.8}).items()
+    }
+
+    if tb_df.empty:
+        return ConsolidationResult(
+            passed=False,
+            checks={"empty_tb": True},
+            summary={},
+            ratios={},
+        )
+
+    df = tb_df.copy()
+    if "entity_id" not in df.columns:
+        df["entity_id"] = "PARENT"
+
+    ent_ccy: dict[str, str] = {}
+    if not entities_df.empty and "entity_id" in entities_df.columns:
+        ccy_col = "currency" if "currency" in entities_df.columns else None
+        for _, row in entities_df.iterrows():
+            eid = str(row.get("entity_id", ""))
+            ent_ccy[eid] = str(row.get(ccy_col, "GBP") if ccy_col else "GBP").upper()
+
+    df["currency"] = df["entity_id"].map(lambda e: ent_ccy.get(str(e), "GBP"))
+    df["fx_rate"] = df["currency"].map(lambda c: rates.get(str(c).upper(), 1.0))
+    balance_col = "balance" if "balance" in df.columns else None
+    df["balance_reporting"] = (
+        pd.to_numeric(df[balance_col], errors="coerce").fillna(0.0) * df["fx_rate"]
+        if balance_col
+        else 0.0
+    )
+
+    stmt_series = (
+        df["statement"].astype(str).str.upper()
+        if "statement" in df.columns
+        else pd.Series(["BS"] * len(df), index=df.index)
+    )
+    cat_series = (
+        df["category"].astype(str).str.lower()
+        if "category" in df.columns
+        else pd.Series(["other"] * len(df), index=df.index)
+    )
+
+    def cat_sum(stmt: str, cat: str) -> float:
+        mask = (stmt_series == stmt) & (cat_series == cat)
+        return float(df.loc[mask, "balance_reporting"].sum())
+
+    revenue = -cat_sum("IS", "revenue")
+    cogs = cat_sum("IS", "cogs")
+    opex = cat_sum("IS", "opex")
+    interest = cat_sum("IS", "interest_expense")
+    tax = cat_sum("IS", "tax_expense")
+    gross_profit = revenue - cogs
+    ebit = gross_profit - opex
+    net_income = ebit - interest - tax
+
+    cash = cat_sum("BS", "cash")
+    ar = cat_sum("BS", "accounts_receivable")
+    inventory = cat_sum("BS", "inventory")
+    total_assets = cash + ar + inventory
+
+    ap = -cat_sum("BS", "accounts_payable")
+    debt = -cat_sum("BS", "long_term_debt")
+    total_liabilities = ap + debt
+
+    opening_equity = -cat_sum("BS", "equity")
+    total_equity = opening_equity + net_income
+
+    balance_diff = total_assets - (total_liabilities + total_equity)
+    passed = abs(balance_diff) < 1e-6
+
+    summary = {
+        "revenue": revenue,
+        "gross_profit": gross_profit,
+        "ebit": ebit,
+        "net_income": net_income,
+        "total_assets": total_assets,
+        "total_liabilities": total_liabilities,
+        "total_equity": total_equity,
+        "balance_diff": balance_diff,
+    }
+    ratios = {
+        "gross_margin": (gross_profit / revenue) if revenue else None,
+        "net_margin": (net_income / revenue) if revenue else None,
+        "debt_to_equity": (total_liabilities / total_equity) if total_equity else None,
+    }
+    checks = {
+        "balance_sheet_balanced": passed,
+        "row_count": int(len(df)),
+    }
+    return ConsolidationResult(passed=passed, checks=checks, summary=summary, ratios=ratios)
