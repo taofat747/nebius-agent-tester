@@ -1,416 +1,289 @@
-from __future__ import annotations
-
-from dataclasses import dataclass
-from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
-from typing import Any
+import re
+from openpyxl import Workbook, load_workbook
+from openpyxl.chart import BarChart, PieChart, Reference
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import column_index_from_string, get_column_letter
 
-from openpyxl import Workbook
-from openpyxl.utils import get_column_letter
-import pandas as pd
+_CELL_REF_RE = re.compile(r"^\$?[A-Za-z]{1,3}\$?\d+$")
 
-TOLERANCE = Decimal("0.05")
-
-
-def _d(val: Any) -> Decimal:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return Decimal("0")
-    return Decimal(str(val).replace(",", "").strip())
-
-
-def _q(val: Decimal, places: str = "0.01") -> float:
-    return float(val.quantize(Decimal(places), rounding=ROUND_HALF_UP))
+_HEADER_FILL = PatternFill("solid", fgColor="1F4E78")
+_KPI_FILL = PatternFill("solid", fgColor="F2F5F9")
+_HEADER_FONT = Font(color="FFFFFF", bold=True, size=11)
+_TITLE_FONT = Font(color="1F4E78", bold=True, size=16)
+_KPI_VAL_FONT = Font(color="0F172A", bold=True, size=14)
+_THIN_SIDE = Side(style="thin", color="CBD5E1")
+_CARD_BORDER = Border(left=_THIN_SIDE, right=_THIN_SIDE, top=_THIN_SIDE, bottom=_THIN_SIDE)
 
 
-def _div(num: Decimal, den: Decimal) -> float | None:
-    if den == 0:
-        return None
-    return _q(num / den, "0.0001")
+def _validate_formula(value: Any) -> Any:
+    if not isinstance(value, str):
+        return value
+    s = value.strip()
+    if s.startswith("="):
+        if s.count("(") != s.count(")"):
+            raise ValueError(f"Unbalanced parentheses in formula: {value!r}")
+        return s
+    return value
 
 
-@dataclass
-class ConsolidationResult:
-    passed: bool
-    checks: list[dict[str, Any]]
-    consolidated_tb: pd.DataFrame
-    summary: dict[str, float]
-    ratios: dict[str, dict[str, float | None]]
+def _col_to_index(col: str | int) -> int:
+    if isinstance(col, int):
+        return col
+    c = str(col).strip().upper()
+    return column_index_from_string(c) if c.isalpha() else int(c)
 
 
-def consolidate_and_verify(
-    entities_df: pd.DataFrame,
-    tb_df: pd.DataFrame,
-    fx_rates: dict[str, Decimal] | None = None,
-    ic_tolerance: Decimal = TOLERANCE,
-) -> ConsolidationResult:
+def _auto_fit_columns(ws, min_width: int = 14, max_width: int = 38) -> None:
+    for col in ws.columns:
+        letter = get_column_letter(col[0].column)
+        longest = 0
+        for cell in col[:200]:
+            val = "" if cell.value is None else str(cell.value)
+            if not val.startswith("="):
+                longest = max(longest, len(val))
+        ws.column_dimensions[letter].width = max(min_width, min(max_width, longest + 4))
+
+
+def apply_workbook_operations(
+    excel_bytes: bytes | None,
+    operations: list[dict[str, Any]],
+) -> tuple[bytes, dict[str, Any]]:
     """
-    Expected columns:
-      entities_df: entity_id, currency, ownership_pct (0.0 to 1.0), is_parent
-      tb_df: entity_id, account_code, account_name, statement (BS|IS|CF),
-             category, balance (debit positive, credit negative), is_intercompany,
-             ic_counterparty_id, fx_type (SPOT|AVG|HIST)
+    Execute declarative workbook operations on an existing .xlsx (or a blank Workbook if None).
+
+    Supported op types:
+      - create_sheet: {"op": "create_sheet", "name": "Summary", "replace": True, "index": 0}
+      - delete_sheet: {"op": "delete_sheet", "name": "OldSheet"}
+      - rename_sheet: {"op": "rename_sheet", "old_name": "Sheet1", "new_name": "Data"}
+      - add_columns: {"op": "add_columns", "sheet": "Data", "header_row": 1,
+                      "columns": [{"col": "H", "header": "Margin %", "formula_template": "=IFERROR(G{row}/E{row},0)",
+                                   "start_row": 2, "end_row": 50, "num_format": "0.0%"}]}
+      - fill_column: {"op": "fill_column", "sheet": "Data", "col": "G", "start_row": 2,
+                      "end_row": 50, "formula_template": "=E{row}*F{row}", "num_format": "#,##0.00"}
+      - set_cells: {"op": "set_cells", "sheet": "Summary", "cells": {"B2": "=SUM(Data!G2:G50)"}}
+      - write_rows: {"op": "write_rows", "sheet": "Summary", "start_row": 4, "start_col": 1,
+                     "rows": [["Metric", "Value"], ["Total", "=B2"]]}
+      - format_range: {"op": "format_range", "sheet": "Summary", "range": "A4:B4",
+                       "bold": True, "fill_hex": "1F4E78", "font_hex": "FFFFFF", "num_format": "#,##0.00"}
+      - build_dashboard: {"op": "build_dashboard", "sheet": "Dashboard", "replace": True,
+                        "title": "Executive Dashboard",
+                        "kpis": [{"label": "Revenue", "formula": "=SUM(Data!E2:E50)", "num_format": "#,##0"}],
+                        "table": {"title": "Breakdown", "rows": [["Category", "Amount"], ["A", "=B2"]]},
+                        "chart": {"type": "bar", "title": "By Category", "categories_range": "A9:A12",
+                                  "values_range": "B9:B12", "anchor": "E5"}}
     """
-    fx_rates = {str(k).upper(): _d(v) for k, v in (fx_rates or {"GBP": 1}).items()}
-    checks: list[dict[str, Any]] = []
+    wb = load_workbook(BytesIO(excel_bytes), data_only=False) if excel_bytes else Workbook()
+    applied: list[dict[str, Any]] = []
+    errors: list[str] = []
 
-    df = tb_df.copy()
-    if df.empty:
-        raise ValueError("trial_balance must contain at least one row.")
+    for idx, op_spec in enumerate(operations):
+        op = str(op_spec.get("op", "")).strip()
+        try:
+            if op == "create_sheet":
+                name = str(op_spec["name"])[:31]
+                replace = bool(op_spec.get("replace", False))
+                if name in wb.sheetnames:
+                    if replace:
+                        del wb[name]
+                    else:
+                        applied.append({"op": op, "name": name, "status": "already_exists"})
+                        continue
+                pos = op_spec.get("index")
+                ws = wb.create_sheet(title=name, index=pos) if pos is not None else wb.create_sheet(title=name)
+                applied.append({"op": op, "name": ws.title})
 
-    for col, default in [
-        ("entity_id", ""),
-        ("account_code", ""),
-        ("account_name", ""),
-        ("statement", "BS"),
-        ("category", "other"),
-        ("balance", 0),
-        ("is_intercompany", False),
-        ("ic_counterparty_id", None),
-        ("fx_type", "SPOT"),
-    ]:
-        if col not in df.columns:
-            df[col] = default
+            elif op == "delete_sheet":
+                name = str(op_spec["name"])
+                if name in wb.sheetnames and len(wb.sheetnames) > 1:
+                    del wb[name]
+                    applied.append({"op": op, "name": name})
+                else:
+                    errors.append(f"Cannot delete sheet '{name}'")
 
-    df["entity_id"] = df["entity_id"].fillna("").astype(str)
-    df["account_code"] = df["account_code"].fillna("").astype(str)
-    df["account_name"] = df["account_name"].fillna("").astype(str)
-    df["statement"] = df["statement"].fillna("BS").astype(str).str.upper()
-    df["category"] = df["category"].fillna("other").astype(str)
-    df["balance_dec"] = df["balance"].apply(_d)
-    df["is_intercompany"] = df["is_intercompany"].fillna(False).astype(bool)
-    df["fx_type"] = df["fx_type"].fillna("SPOT").astype(str).str.upper()
+            elif op == "rename_sheet":
+                old_name = str(op_spec["old_name"])
+                new_name = str(op_spec["new_name"])[:31]
+                if old_name in wb.sheetnames:
+                    wb[old_name].title = new_name
+                    applied.append({"op": op, "old": old_name, "new": new_name})
+                else:
+                    errors.append(f"Missing sheet '{old_name}'")
 
-    ent = entities_df.copy()
-    if ent.empty:
-        raise ValueError("entities must contain at least one row.")
-    if "entity_id" not in ent.columns:
-        raise ValueError("entities must include entity_id.")
-    if "ownership_pct" not in ent.columns:
-        ent["ownership_pct"] = 1.0
-    if "is_parent" not in ent.columns:
-        ent["is_parent"] = False
-    if "currency" not in ent.columns:
-        ent["currency"] = "GBP"
+            elif op == "add_columns":
+                sheet_name = op_spec.get("sheet") or wb.sheetnames[0]
+                ws = wb[sheet_name]
+                header_row = int(op_spec.get("header_row", 1))
+                for col_spec in op_spec.get("columns", []):
+                    col_idx = _col_to_index(col_spec["col"])
+                    hdr_cell = ws.cell(row=header_row, column=col_idx, value=col_spec.get("header", ""))
+                    hdr_cell.font = _HEADER_FONT
+                    hdr_cell.fill = _HEADER_FILL
+                    hdr_cell.alignment = Alignment(horizontal="center", vertical="center")
 
-    ent["entity_id"] = ent["entity_id"].astype(str)
-    ent["ownership_dec"] = ent["ownership_pct"].fillna(1.0).apply(_d)
-    ent_map = ent.set_index("entity_id").to_dict(orient="index")
+                    tmpl = col_spec.get("formula_template")
+                    if tmpl:
+                        start_r = int(col_spec.get("start_row", header_row + 1))
+                        end_r = int(col_spec.get("end_row", ws.max_row))
+                        num_fmt = col_spec.get("num_format")
+                        for r in range(start_r, end_r + 1):
+                            cell = ws.cell(row=r, column=col_idx, value=_validate_formula(tmpl.format(row=r)))
+                            if num_fmt:
+                                cell.number_format = num_fmt
+                _auto_fit_columns(ws)
+                applied.append({"op": op, "sheet": sheet_name, "count": len(op_spec.get("columns", []))})
 
-    # 1. Per-entity Trial Balance balance check
-    for eid, grp in df.groupby("entity_id"):
-        tb_sum = grp["balance_dec"].sum()
-        ok = abs(tb_sum) <= ic_tolerance
-        checks.append({
-            "check": f"TB_BALANCE_{eid}",
-            "passed": ok,
-            "diff": _q(tb_sum),
-            "detail": "Entity trial balance sum should equal 0 (debits +, credits -).",
-        })
+            elif op == "fill_column":
+                sheet_name = op_spec.get("sheet") or wb.sheetnames[0]
+                ws = wb[sheet_name]
+                col_idx = _col_to_index(op_spec["col"])
+                start_r = int(op_spec["start_row"])
+                end_r = int(op_spec["end_row"])
+                tmpl = str(op_spec["formula_template"])
+                num_fmt = op_spec.get("num_format")
+                for r in range(start_r, end_r + 1):
+                    cell = ws.cell(row=r, column=col_idx, value=_validate_formula(tmpl.format(row=r)))
+                    if num_fmt:
+                        cell.number_format = num_fmt
+                applied.append({"op": op, "sheet": sheet_name, "rows": f"{start_r}:{end_r}"})
 
-    # 2. FX translation to reporting currency
-    def translate_row(row: pd.Series) -> Decimal:
-        eid = row["entity_id"]
-        ccy = str(ent_map.get(eid, {}).get("currency", "GBP")).upper()
-        rate = fx_rates.get(ccy, Decimal("1"))
-        return row["balance_dec"] * rate
+            elif op == "set_cells":
+                sheet_name = op_spec.get("sheet") or wb.sheetnames[0]
+                ws = wb[sheet_name]
+                cells: dict[str, Any] = op_spec.get("cells", {})
+                for ref, val in cells.items():
+                    ref_u = str(ref).strip().upper()
+                    if not _CELL_REF_RE.match(ref_u):
+                        errors.append(f"Invalid cell ref '{ref}'")
+                        continue
+                    ws[ref_u] = _validate_formula(val)
+                applied.append({"op": op, "sheet": sheet_name, "count": len(cells)})
 
-    df["reporting_dec"] = df.apply(translate_row, axis=1)
+            elif op == "write_rows":
+                sheet_name = op_spec.get("sheet") or wb.sheetnames[0]
+                ws = wb[sheet_name]
+                start_r = int(op_spec.get("start_row", 1))
+                start_c = _col_to_index(op_spec.get("start_col", 1))
+                rows = op_spec.get("rows", [])
+                for r_off, row_vals in enumerate(rows):
+                    for c_off, val in enumerate(row_vals):
+                        ws.cell(row=start_r + r_off, column=start_c + c_off, value=_validate_formula(val))
+                _auto_fit_columns(ws)
+                applied.append({"op": op, "sheet": sheet_name, "rows": len(rows)})
 
-    # 3. Intercompany reconciliation (before elimination)
-    ic_df = df[df["is_intercompany"]].copy()
-    ic_net = ic_df["reporting_dec"].sum() if not ic_df.empty else Decimal("0")
-    ic_ok = abs(ic_net) <= ic_tolerance
-    checks.append({
-        "check": "INTERCOMPANY_RECONCILIATION",
-        "passed": ic_ok,
-        "diff": _q(ic_net),
-        "detail": "Intercompany balances should net to ~0 before elimination.",
-    })
+            elif op == "format_range":
+                sheet_name = op_spec.get("sheet") or wb.sheetnames[0]
+                ws = wb[sheet_name]
+                cell_range = str(op_spec["range"])
+                fill = PatternFill("solid", fgColor=op_spec["fill_hex"].lstrip("#")) if op_spec.get("fill_hex") else None
+                font_color = op_spec.get("font_hex", "000000").lstrip("#")
+                bold = bool(op_spec.get("bold", False))
+                num_fmt = op_spec.get("num_format")
+                for row in ws[cell_range]:
+                    for cell in row:
+                        if fill:
+                            cell.fill = fill
+                        cell.font = Font(color=font_color, bold=bold)
+                        cell.border = _CARD_BORDER
+                        if num_fmt:
+                            cell.number_format = num_fmt
+                applied.append({"op": op, "sheet": sheet_name, "range": cell_range})
 
-    # 4. Eliminate intercompany lines (retain unmatched variance as an audit flag)
-    non_ic_df = df[~df["is_intercompany"]].copy()
-    consolidated = (
-        non_ic_df.groupby(
-            ["statement", "category", "account_code", "account_name"],
-            as_index=False,
-        )["reporting_dec"]
-        .sum()
-    )
+            elif op == "build_dashboard":
+                dash_name = str(op_spec.get("sheet", "Dashboard"))[:31]
+                replace = bool(op_spec.get("replace", True))
+                if dash_name in wb.sheetnames:
+                    if replace:
+                        del wb[dash_name]
+                    else:
+                        dash_name = f"{dash_name[:26]}_v2"
+                ws = wb.create_sheet(title=dash_name, index=0)
+                ws.views.sheetView[0].showGridLines = True
 
-    if not ic_ok:
-        suspense_row = pd.DataFrame([{
-            "statement": "BS",
-            "category": "ic_suspense",
-            "account_code": "99999",
-            "account_name": "Intercompany Unreconciled Variance",
-            "reporting_dec": ic_net,
-        }])
-        consolidated = pd.concat([consolidated, suspense_row], ignore_index=True)
+                title = op_spec.get("title", "Financial Dashboard")
+                ws["A1"] = title
+                ws["A1"].font = _TITLE_FONT
+                ws.row_dimensions[1].height = 28
 
-    # 5. Category totals (signs normalized for reporting)
-    def cat_sum(stmt: str, cat: str) -> Decimal:
-        sub = consolidated[
-            (consolidated["statement"] == stmt) & (consolidated["category"] == cat)
-        ]
-        return sub["reporting_dec"].sum() if not sub.empty else Decimal("0")
+                # KPI cards across rows 3-4
+                kpis = op_spec.get("kpis", [])
+                for i, kpi in enumerate(kpis):
+                    col = 1 + i * 2
+                    lbl_cell = ws.cell(row=3, column=col, value=kpi.get("label", f"KPI {i+1}"))
+                    val_cell = ws.cell(row=4, column=col, value=_validate_formula(kpi.get("formula", 0)))
+                    lbl_cell.font = Font(bold=True, size=10, color="334155")
+                    val_cell.font = _KPI_VAL_FONT
+                    if kpi.get("num_format"):
+                        val_cell.number_format = kpi["num_format"]
+                    for r in (3, 4):
+                        c = ws.cell(row=r, column=col)
+                        c.fill = _KPI_FILL
+                        c.border = _CARD_BORDER
+                        c.alignment = Alignment(horizontal="center", vertical="center")
+                    ws.row_dimensions[3].height = 20
+                    ws.row_dimensions[4].height = 28
 
-    revenue = -cat_sum("IS", "revenue")          # credits -> positive
-    cogs = cat_sum("IS", "cogs")                # debits -> positive
-    opex = cat_sum("IS", "opex")
-    interest_exp = cat_sum("IS", "interest_expense")
-    tax_exp = cat_sum("IS", "tax_expense")
-    ebitda_adj = cat_sum("IS", "da")
+                # Summary table
+                table = op_spec.get("table") or {}
+                t_rows = table.get("rows", [])
+                start_row = 7
+                if table.get("title"):
+                    ws.cell(row=6, column=1, value=table["title"]).font = Font(bold=True, size=12, color="1F4E78")
+                for r_off, r_vals in enumerate(t_rows):
+                    for c_off, val in enumerate(r_vals):
+                        cell = ws.cell(row=start_row + r_off, column=1 + c_off, value=_validate_formula(val))
+                        cell.border = _CARD_BORDER
+                        if r_off == 0:
+                            cell.fill = _HEADER_FILL
+                            cell.font = _HEADER_FONT
+                        elif isinstance(val, str) and val.startswith("="):
+                            cell.number_format = table.get("num_format", "#,##0.00")
 
-    gross_profit = revenue - cogs
-    ebit = gross_profit - opex
-    ebt = ebit - interest_exp
-    net_income = ebt - tax_exp
-    ebitda = ebit + ebitda_adj
+                # Optional chart
+                chart_cfg = op_spec.get("chart")
+                if chart_cfg:
+                    ctype = str(chart_cfg.get("type", "bar")).lower()
+                    chart = PieChart() if ctype == "pie" else BarChart()
+                    chart.title = chart_cfg.get("title", "Chart")
+                    val_ref_str = chart_cfg["values_range"]
+                    sheet_prefix = dash_name
+                    v_sheet, v_rng = (val_ref_str.split("!", 1) if "!" in val_ref_str else (dash_name, val_ref_str))
+                    v_start, v_end = v_rng.split(":")
+                    c1, r1 = _split_ref(v_start)
+                    c2, r2 = _split_ref(v_end)
+                    data_ref = Reference(wb[v_sheet], min_col=c1, min_row=r1, max_col=c2, max_row=r2)
+                    chart.add_data(data_ref, titles_from_data=bool(chart_cfg.get("titles_from_data", False)))
 
-    cash = cat_sum("BS", "cash")
-    ar = cat_sum("BS", "accounts_receivable")
-    inventory = cat_sum("BS", "inventory")
-    other_ca = cat_sum("BS", "other_current_assets")
-    current_assets = cash + ar + inventory + other_ca
+                    if chart_cfg.get("categories_range"):
+                        cat_ref_str = chart_cfg["categories_range"]
+                        k_sheet, k_rng = (cat_ref_str.split("!", 1) if "!" in cat_ref_str else (dash_name, cat_ref_str))
+                        kc1, kr1, kc2, kr2 = *_split_ref(k_rng.split(":")[0]), *_split_ref(k_rng.split(":")[1])
+                        cats_ref = Reference(wb[k_sheet], min_col=kc1, min_row=kr1, max_col=kc2, max_row=kr2)
+                        chart.set_categories(cats_ref)
 
-    ppe = cat_sum("BS", "ppe")
-    other_nca = cat_sum("BS", "other_non_current_assets")
-    total_assets = current_assets + ppe + other_nca
+                    ws.add_chart(chart, chart_cfg.get("anchor", "E6"))
 
-    ap = -cat_sum("BS", "accounts_payable")
-    st_debt = -cat_sum("BS", "short_term_debt")
-    other_cl = -cat_sum("BS", "other_current_liabilities")
-    current_liabilities = ap + st_debt + other_cl
+                _auto_fit_columns(ws)
+                applied.append({"op": op, "sheet": dash_name, "kpis": len(kpis)})
 
-    lt_debt = -cat_sum("BS", "long_term_debt")
-    other_ncl = -cat_sum("BS", "other_non_current_liabilities")
-    total_liabilities = current_liabilities + lt_debt + other_ncl
+            else:
+                errors.append(f"Unknown op '{op}' at index {idx}")
+        except Exception as exc:
+            errors.append(f"Op {idx} ({op}) failed: {exc}")
 
-    equity_ex_nci = -(cat_sum("BS", "equity") + net_income)
-
-    # Non-controlling interest (NCI) on subsidiary net income
-    nci_net_income = Decimal("0")
-    for eid, meta in ent_map.items():
-        if not bool(meta.get("is_parent", False)):
-            own = meta["ownership_dec"]
-            sub_is = df[(df["entity_id"] == eid) & (df["statement"] == "IS")]
-            sub_rev = -sub_is[sub_is["category"] == "revenue"]["reporting_dec"].sum()
-            sub_cost = sub_is[
-                sub_is["category"].isin(["cogs", "opex", "interest_expense", "tax_expense"])
-            ]["reporting_dec"].sum()
-            sub_ni = sub_rev - sub_cost
-            nci_net_income += sub_ni * (Decimal("1") - own)
-
-    total_equity = equity_ex_nci + nci_net_income
-
-    # 6. Consolidated Accounting Equation Check: A = L + E
-    bs_diff = total_assets - (total_liabilities + total_equity)
-    bs_ok = abs(bs_diff) <= ic_tolerance
-    checks.append({
-        "check": "BALANCE_SHEET_EQUATION",
-        "passed": bs_ok,
-        "diff": _q(bs_diff),
-        "detail": "Total Assets must equal Total Liabilities + Total Equity.",
-    })
-
-    # 7. Cash Flow reconciliation (if CF rows provided)
-    ocf = cat_sum("CF", "operating_cf")
-    capex = cat_sum("CF", "capex")
-    fcf = ocf - abs(capex)
-
-    total_debt = st_debt + lt_debt
-    capital_employed = total_assets - current_liabilities
-    invested_capital = total_debt + total_equity - cash
-
-    summary = {
-        "revenue": _q(revenue),
-        "gross_profit": _q(gross_profit),
-        "ebit": _q(ebit),
-        "ebitda": _q(ebitda),
-        "net_income": _q(net_income),
-        "nci_net_income": _q(nci_net_income),
-        "cash": _q(cash),
-        "current_assets": _q(current_assets),
-        "total_assets": _q(total_assets),
-        "current_liabilities": _q(current_liabilities),
-        "total_liabilities": _q(total_liabilities),
-        "total_debt": _q(total_debt),
-        "total_equity": _q(total_equity),
-        "operating_cf": _q(ocf),
-        "free_cash_flow": _q(fcf),
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue(), {
+        "sheets": wb.sheetnames,
+        "applied_count": len(applied),
+        "applied": applied,
+        "errors": errors,
     }
 
-    # 8. Comprehensive Financial Ratios
-    ratios: dict[str, dict[str, float | None]] = {
-        "liquidity": {
-            "current_ratio": _div(current_assets, current_liabilities),
-            "quick_ratio": _div(current_assets - inventory, current_liabilities),
-            "cash_ratio": _div(cash, current_liabilities),
-            "working_capital": _q(current_assets - current_liabilities),
-        },
-        "solvency_leverage": {
-            "debt_to_equity": _div(total_debt, total_equity),
-            "debt_to_assets": _div(total_debt, total_assets),
-            "equity_ratio": _div(total_equity, total_assets),
-            "interest_coverage": _div(ebit, interest_exp),
-            "net_debt_to_ebitda": _div(total_debt - cash, ebitda),
-        },
-        "profitability": {
-            "gross_margin": _div(gross_profit, revenue),
-            "operating_margin": _div(ebit, revenue),
-            "ebitda_margin": _div(ebitda, revenue),
-            "net_margin": _div(net_income, revenue),
-            "return_on_assets_roa": _div(net_income, total_assets),
-            "return_on_equity_roe": _div(net_income, total_equity),
-            "roce": _div(ebit, capital_employed),
-            "roic_approx": _div(ebit * (Decimal("1") - _d(0.25)), invested_capital),
-        },
-        "efficiency": {
-            "asset_turnover": _div(revenue, total_assets),
-            "receivables_turnover": _div(revenue, ar),
-            "dso_days": _div(ar * Decimal("365"), revenue),
-            "inventory_turnover": _div(cogs, inventory),
-            "dio_days": _div(inventory * Decimal("365"), cogs),
-            "payables_turnover": _div(cogs, ap),
-            "dpo_days": _div(ap * Decimal("365"), cogs),
-        },
-        "cash_flow": {
-            "ocf_to_sales": _div(ocf, revenue),
-            "ocf_to_current_liabilities": _div(ocf, current_liabilities),
-            "fcf_to_debt": _div(fcf, total_debt),
-            "cash_conversion_ocf_to_ni": _div(ocf, net_income),
-        },
-    }
-    ratios["efficiency"]["cash_conversion_cycle_days"] = (
-        None
-        if None in (
-            ratios["efficiency"]["dso_days"],
-            ratios["efficiency"]["dio_days"],
-            ratios["efficiency"]["dpo_days"],
-        )
-        else _q(
-            Decimal(str(ratios["efficiency"]["dso_days"]))
-            + Decimal(str(ratios["efficiency"]["dio_days"]))
-            - Decimal(str(ratios["efficiency"]["dpo_days"])),
-            "0.01",
-        )
-    )
 
-    all_passed = all(c["passed"] for c in checks)
-    return ConsolidationResult(
-        passed=all_passed,
-        checks=checks,
-        consolidated_tb=consolidated,
-        summary=summary,
-        ratios=ratios,
-    )
-def build_live_formula_workbook(
-    entities: list[dict[str, Any]],
-    tb_rows: list[dict[str, Any]],
-    fx_rates: dict[str, float] | None = None,
-) -> bytes:
-    """Build a multi-sheet .xlsx workbook with live Excel formulas."""
-    rates = {str(k).upper(): float(v) for k, v in (fx_rates or {"GBP": 1.0, "USD": 0.8}).items()}
-    wb = Workbook()
-
-    # 1. Assumptions & FX
-    ws_fx = wb.active
-    ws_fx.title = "Assumptions"
-    ws_fx.append(["Currency", "FX_Rate"])
-    fx_row_map: dict[str, int] = {}
-    for idx, (ccy, rate) in enumerate(rates.items(), start=2):
-        ws_fx.append([ccy, rate])
-        fx_row_map[ccy] = idx
-
-    # 2. Trial Balance (raw inputs + live FX translation formula)
-    ws_tb = wb.create_sheet("Trial_Balance")
-    ws_tb.append([
-        "entity_id",
-        "currency",
-        "account_code",
-        "account_name",
-        "statement",
-        "category",
-        "balance_local",
-        "fx_rate",
-        "balance_reporting",
-    ])
-
-    ent_ccy = {
-        str(e.get("entity_id", "")): str(e.get("currency", "GBP")).upper()
-        for e in entities
-    }
-
-    for r_idx, row in enumerate(tb_rows, start=2):
-        eid = str(row.get("entity_id", ""))
-        ccy = ent_ccy.get(eid, "GBP")
-        fx_cell = f"Assumptions!$B${fx_row_map.get(ccy, 2)}"
-        ws_tb.append([
-            eid,
-            ccy,
-            row.get("account_code", ""),
-            row.get("account_name", ""),
-            str(row.get("statement", "BS")).upper(),
-            str(row.get("category", "other")),
-            float(row.get("balance", 0) or 0),
-            f"={fx_cell}",
-            f"=G{r_idx}*H{r_idx}",
-        ])
-
-    last_row = max(2, len(tb_rows) + 1)
-
-    # 3. Statements & Live Formulas
-    ws_fs = wb.create_sheet("Statements")
-    ws_fs.append(["Line Item", "Amount (Reporting)", "Formula / Notes"])
-
-    def sumifs_formula(stmt: str, cat: str, negate: bool = False) -> str:
-        expr = (
-            f'SUMIFS(Trial_Balance!$I$2:$I${last_row},'
-            f'Trial_Balance!$E$2:$E${last_row},"{stmt}",'
-            f'Trial_Balance!$F$2:$F${last_row},"{cat}")'
-        )
-        return f"=-({expr})" if negate else f"={expr}"
-
-    lines = [
-        ("Revenue", sumifs_formula("IS", "revenue", negate=True), "Credits normalized positive"),
-        ("COGS", sumifs_formula("IS", "cogs", negate=False), "Debits positive"),
-        ("Gross Profit", "=B2-B3", "Revenue - COGS"),
-        ("OpEx", sumifs_formula("IS", "opex", negate=False), ""),
-        ("EBIT", "=B4-B5", "Gross Profit - OpEx"),
-        ("Interest Expense", sumifs_formula("IS", "interest_expense", negate=False), ""),
-        ("Tax Expense", sumifs_formula("IS", "tax_expense", negate=False), ""),
-        ("Net Income", "=B6-B7-B8", "EBIT - Interest - Tax"),
-        ("Cash", sumifs_formula("BS", "cash", negate=False), ""),
-        ("Accounts Receivable", sumifs_formula("BS", "accounts_receivable", negate=False), ""),
-        ("Inventory", sumifs_formula("BS", "inventory", negate=False), ""),
-        ("Total Assets", "=SUM(B10:B12)", "Expand range if adding PPE/other assets"),
-        ("Accounts Payable", sumifs_formula("BS", "accounts_payable", negate=True), ""),
-        ("Long-Term Debt", sumifs_formula("BS", "long_term_debt", negate=True), ""),
-        ("Total Liabilities", "=B14+B15", ""),
-        ("Opening Equity", sumifs_formula("BS", "equity", negate=True), ""),
-        ("Total Equity", "=B17+B9", "Opening Equity + Net Income"),
-        ("Balance Check (A - L - E)", "=B13-(B16+B18)", "Should equal 0"),
-    ]
-
-    bold_labels = {
-        "Gross Profit",
-        "EBIT",
-        "Net Income",
-        "Total Assets",
-        "Total Liabilities",
-        "Total Equity",
-    }
-
-    for row_num, (label, formula, note) in enumerate(lines, start=2):
-        ws_fs.append([label, formula, note])
-        if label in bold_labels:
-            ws_fs[f"A{row_num}"].font = ws_fs[f"A{row_num}"].font.copy(bold=True)
-
-    for ws in (ws_fx, ws_tb, ws_fs):
-        for col_idx in range(1, ws.max_column + 1):
-            col_letter = get_column_letter(col_idx)
-            ws.column_dimensions[col_letter].width = 24
-
-    buf = BytesIO()
-    wb.save(buf)
-    return buf.getvalue()
+def _split_ref(ref: str) -> tuple[int, int]:
+    clean = ref.replace("$", "").strip().upper()
+    m = re.match(r"^([A-Z]+)(\d+)$", clean)
+    if not m:
+        raise ValueError(f"Invalid cell reference: {ref}")
+    return column_index_from_string(m.group(1)), int(m.group(2))
