@@ -104,7 +104,10 @@ def inspect_excel_workbook(excel_bytes: bytes, max_rows: int = 20) -> str:
         ws = wb[name]
         parts.append(f"\n### Sheet: `{name}` ({ws.max_row} rows x {ws.max_column} cols)")
         rows_preview: list[str] = []
-        for r_idx, row in enumerate(ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row), values_only=True), start=1):
+        for r_idx, row in enumerate(
+            ws.iter_rows(min_row=1, max_row=min(max_rows, ws.max_row), values_only=True),
+            start=1,
+        ):
             if any(v is not None and str(v).strip() != "" for v in row):
                 vals = ["" if v is None else str(v) for v in row]
                 rows_preview.append(f"Row {r_idx}: " + " | ".join(vals[:12]))
@@ -113,7 +116,9 @@ def inspect_excel_workbook(excel_bytes: bytes, max_rows: int = 20) -> str:
 
 
 def _map_columns(df: pd.DataFrame) -> tuple[dict[str, str], list[str]]:
-    norm_to_orig = {str(c).strip().lower().replace(" ", "_"): str(c) for c in df.columns}
+    norm_to_orig = {
+        str(c).strip().lower().replace(" ", "_"): str(c) for c in df.columns
+    }
     mapped: dict[str, str] = {}
     used_orig: set[str] = set()
     for canonical, aliases in _COL_ALIASES.items():
@@ -195,7 +200,13 @@ def consolidate_and_verify(
         stmt_s = pd.Series([""] * len(df), index=df.index)
 
     if "category" in mapped:
-        cat_s = df[mapped["category"]].astype(str).str.strip().str.lower().str.replace(" ", "_")
+        cat_s = (
+            df[mapped["category"]]
+            .astype(str)
+            .str.strip()
+            .str.lower()
+            .str.replace(" ", "_")
+        )
     else:
         cat_s = pd.Series([""] * len(df), index=df.index)
 
@@ -229,7 +240,8 @@ def consolidate_and_verify(
 
     balance_diff = total_assets - (total_liabilities + total_equity)
     has_nonzero_activity = any(
-        abs(v) > 1e-6 for v in (revenue, cogs, opex, total_assets, total_liabilities, opening_equity)
+        abs(v) > 1e-6
+        for v in (revenue, cogs, opex, total_assets, total_liabilities, opening_equity)
     )
     if not has_nonzero_activity:
         warnings.append(
@@ -554,3 +566,193 @@ def apply_workbook_operations(
     excel_bytes: bytes | None,
     operations: list[dict[str, Any]],
 ) -> tuple[bytes, dict[str, Any]]:
+    """Execute declarative workbook operations on an existing .xlsx (or a blank Workbook if None)."""
+    wb = (
+        load_workbook(BytesIO(excel_bytes), data_only=False)
+        if excel_bytes
+        else Workbook()
+    )
+    applied: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    def _resolve_sheet(op_spec: dict[str, Any]):
+        sheet_name = op_spec.get("sheet")
+        if sheet_name and sheet_name in wb.sheetnames:
+            return sheet_name, wb[sheet_name]
+        fallback = wb.sheetnames[0]
+        return fallback, wb[fallback]
+
+    for idx, op_spec in enumerate(operations):
+        op = str(op_spec.get("op", "")).strip()
+        try:
+            if op == "create_sheet":
+                name = str(op_spec["name"])[:31]
+                replace = bool(op_spec.get("replace", False))
+                if name in wb.sheetnames:
+                    if replace:
+                        del wb[name]
+                    else:
+                        applied.append({"op": op, "name": name, "status": "already_exists"})
+                        continue
+                pos = op_spec.get("index")
+                ws = (
+                    wb.create_sheet(title=name, index=pos)
+                    if pos is not None
+                    else wb.create_sheet(title=name)
+                )
+                applied.append({"op": op, "name": ws.title})
+
+            elif op == "delete_sheet":
+                name = str(op_spec["name"])
+                if name in wb.sheetnames and len(wb.sheetnames) > 1:
+                    del wb[name]
+                    applied.append({"op": op, "name": name})
+                else:
+                    errors.append(f"Cannot delete sheet '{name}'")
+
+            elif op == "rename_sheet":
+                old_name = str(op_spec["old_name"])
+                new_name = str(op_spec["new_name"])[:31]
+                if old_name in wb.sheetnames:
+                    wb[old_name].title = new_name
+                    applied.append({"op": op, "old": old_name, "new": new_name})
+                else:
+                    errors.append(f"Missing sheet '{old_name}'")
+
+            elif op == "add_columns":
+                sheet_name, ws = _resolve_sheet(op_spec)
+                header_row = int(op_spec.get("header_row", 1))
+                for col_spec in op_spec.get("columns", []):
+                    col_idx = _col_to_index(col_spec["col"])
+                    hdr_cell = ws.cell(
+                        row=header_row,
+                        column=col_idx,
+                        value=col_spec.get("header", ""),
+                    )
+                    hdr_cell.font = _HEADER_FONT
+                    hdr_cell.fill = _HEADER_FILL
+                    hdr_cell.alignment = Alignment(horizontal="center", vertical="center")
+
+                    tmpl = col_spec.get("formula_template")
+                    if tmpl:
+                        start_r = int(col_spec.get("start_row", header_row + 1))
+                        end_r = int(col_spec.get("end_row", ws.max_row))
+                        num_fmt = col_spec.get("num_format")
+                        for r in range(start_r, end_r + 1):
+                            cell = ws.cell(
+                                row=r,
+                                column=col_idx,
+                                value=_validate_formula(tmpl.format(row=r)),
+                            )
+                            if num_fmt:
+                                cell.number_format = num_fmt
+                _auto_fit_columns(ws)
+                applied.append({
+                    "op": op,
+                    "sheet": sheet_name,
+                    "count": len(op_spec.get("columns", [])),
+                })
+
+            elif op == "fill_column":
+                sheet_name, ws = _resolve_sheet(op_spec)
+                col_idx = _col_to_index(op_spec["col"])
+                start_r = int(op_spec["start_row"])
+                end_r = int(op_spec["end_row"])
+                tmpl = str(op_spec["formula_template"])
+                num_fmt = op_spec.get("num_format")
+                for r in range(start_r, end_r + 1):
+                    cell = ws.cell(
+                        row=r,
+                        column=col_idx,
+                        value=_validate_formula(tmpl.format(row=r)),
+                    )
+                    if num_fmt:
+                        cell.number_format = num_fmt
+                applied.append({"op": op, "sheet": sheet_name, "rows": f"{start_r}:{end_r}"})
+
+            elif op == "set_cells":
+                sheet_name, ws = _resolve_sheet(op_spec)
+                cells: dict[str, Any] = op_spec.get("cells", {})
+                for ref, val in cells.items():
+                    ref_u = str(ref).strip().upper()
+                    if not _CELL_REF_RE.match(ref_u):
+                        errors.append(f"Invalid cell ref '{ref}'")
+                        continue
+                    ws[ref_u] = _validate_formula(val)
+                applied.append({"op": op, "sheet": sheet_name, "count": len(cells)})
+
+            elif op == "write_rows":
+                sheet_name, ws = _resolve_sheet(op_spec)
+                start_r = int(op_spec.get("start_row", 1))
+                start_c = _col_to_index(op_spec.get("start_col", 1))
+                rows = op_spec.get("rows", [])
+                for r_off, row_vals in enumerate(rows):
+                    for c_off, val in enumerate(row_vals):
+                        ws.cell(
+                            row=start_r + r_off,
+                            column=start_c + c_off,
+                            value=_validate_formula(val),
+                        )
+                _auto_fit_columns(ws)
+                applied.append({"op": op, "sheet": sheet_name, "rows": len(rows)})
+
+            elif op == "format_range":
+                sheet_name, ws = _resolve_sheet(op_spec)
+                cell_range = str(op_spec["range"])
+                fill = (
+                    PatternFill("solid", fgColor=op_spec["fill_hex"].lstrip("#"))
+                    if op_spec.get("fill_hex")
+                    else None
+                )
+                font_color = op_spec.get("font_hex", "000000").lstrip("#")
+                bold = bool(op_spec.get("bold", False))
+                num_fmt = op_spec.get("num_format")
+                for row in ws[cell_range]:
+                    for cell in row:
+                        if fill:
+                            cell.fill = fill
+                        cell.font = Font(color=font_color, bold=bold)
+                        cell.border = _CARD_BORDER
+                        if num_fmt:
+                            cell.number_format = num_fmt
+                applied.append({"op": op, "sheet": sheet_name, "range": cell_range})
+
+            elif op == "build_dashboard":
+                dash_name = str(op_spec.get("sheet", "Dashboard"))[:31]
+                replace = bool(op_spec.get("replace", True))
+                if dash_name in wb.sheetnames:
+                    if replace:
+                        del wb[dash_name]
+                    else:
+                        dash_name = f"{dash_name[:26]}_v2"
+                ws = wb.create_sheet(title=dash_name, index=0)
+                ws.views.sheetView[0].showGridLines = True
+
+                title = op_spec.get("title", "Financial Dashboard")
+                ws["A1"] = title
+                ws["A1"].font = _TITLE_FONT
+                ws.row_dimensions[1].height = 28
+
+                kpis = op_spec.get("kpis", [])
+                for i, kpi in enumerate(kpis):
+                    col = 1 + i * 2
+                    lbl_cell = ws.cell(row=3, column=col, value=kpi.get("label", f"KPI {i+1}"))
+                    val_cell = ws.cell(
+                        row=4, column=col, value=_validate_formula(kpi.get("formula", 0))
+                    )
+                    lbl_cell.font = Font(bold=True, size=10, color="334155")
+                    val_cell.font = _KPI_VAL_FONT
+                    if kpi.get("num_format"):
+                        val_cell.number_format = kpi["num_format"]
+                    for r in (3, 4):
+                        c = ws.cell(row=r, column=col)
+                        c.fill = _KPI_FILL
+                        c.border = _CARD_BORDER
+                        c.alignment = Alignment(horizontal="center", vertical="center")
+                    ws.row_dimensions[3].height = 20
+                    ws.row_dimensions[4].height = 28
+
+                table = op_spec.get("table") or {}
+                t_rows = table.get("rows", [])
+                start_row = 7
+                if table.get("
