@@ -757,5 +757,24 @@ def apply_workbook_operations(
                 start_row = 7
                 if table.get("title"):
                     ws.cell(row=6, column=1, value=table["title"]).font = Font(
-                        bold=True, size=12, color="1F4E78"
-                    )
+                        bold=True, size=12, color="1F4E78")
+                    def apply_workbook_operations(...):
+    ...
+    for idx, op_spec in enumerate(operations):
+        op = str(op_spec.get("op", "")).strip()
+        try:
+            ...
+            else:
+                errors.append(f"Unknown op '{op}' at index {idx}")
+        except Exception as exc:
+            errors.append(f"Op {idx} ({op}) failed: {exc}")
+
+    out = BytesIO()
+    wb.save(out)
+    return out.getvalue(), {
+        "sheets": wb.sheetnames,
+        "applied_count": len(applied),
+        "applied": applied,
+        "errors": errors,
+    }
+                    
