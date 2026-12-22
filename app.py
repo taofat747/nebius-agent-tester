@@ -438,3 +438,30 @@ if st.session_state.get("workbook_bytes"):
     )
 else:
     st.caption("No Excel workbook generated yet—run consolidation first.")
+def run_excel_formula_tool(args: dict) -> str:
+    uploads = st.session_state.get("excel_uploads") or {}
+    if not uploads:
+        return json.dumps({"error": "No .xlsx file is currently uploaded."})
+
+    filename = args.get("filename")
+    if not filename or filename not in uploads:
+        filename = next(iter(uploads.keys()))
+
+    edits = args.get("edits") or []
+    if not edits:
+        return json.dumps({"error": "No formula edits provided."})
+
+    try:
+        worked_bytes, report = apply_excel_formula_edits(
+            excel_bytes=uploads[filename],
+            edits=edits,
+        )
+        out_name = args.get("output_filename") or filename.replace(".xlsx", "_worked.xlsx")
+        if not out_name.lower().endswith(".xlsx"):
+            out_name += ".xlsx"
+
+        st.session_state["worked_workbook_bytes"] = worked_bytes
+        st.session_state["worked_workbook_name"] = out_name
+        return json.dumps({"status": "ok", "output_filename": out_name, "report": report})
+    except Exception as exc:
+        return json.dumps({"error": f"Workbook edit failed: {exc}"})
